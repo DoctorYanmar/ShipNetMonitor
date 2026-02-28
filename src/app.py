@@ -1,0 +1,892 @@
+"""Main application — CTk GUI with Compact and Expanded modes."""
+
+from __future__ import annotations
+
+import os
+import queue
+import sys
+import threading
+import time
+from datetime import datetime, timezone
+from tkinter import filedialog, messagebox
+
+import customtkinter as ctk
+
+from src.config import AppConfig
+from src.database import Database
+from src.monitor import (
+    MonitorController,
+    PingResult,
+    HttpResult,
+    DnsResult,
+    SpeedResult,
+)
+from src.reporter import Reporter
+from src.widgets.chart_tab import ChartWidget
+from src.widgets.metric_card import MetricCard
+from src.widgets.sparkline import Sparkline
+from src.widgets.status_dot import StatusDot
+
+BASE_DIR = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+LOCK_FILE = os.path.join(BASE_DIR, "shipnet.lock")
+
+
+# ======================================================================
+# Lock file helpers
+# ======================================================================
+
+def _acquire_lock() -> bool:
+    if os.path.exists(LOCK_FILE):
+        try:
+            with open(LOCK_FILE, "r") as f:
+                pid = int(f.read().strip())
+            # Check if process still running
+            try:
+                os.kill(pid, 0)
+                return False  # Another instance running
+            except OSError:
+                pass  # Stale lock
+        except (ValueError, IOError):
+            pass
+    with open(LOCK_FILE, "w") as f:
+        f.write(str(os.getpid()))
+    return True
+
+
+def _release_lock() -> None:
+    try:
+        os.remove(LOCK_FILE)
+    except OSError:
+        pass
+
+
+# ======================================================================
+# Application
+# ======================================================================
+
+class App(ctk.CTk):
+    """Root application — manages Compact and Expanded windows."""
+
+    def __init__(self) -> None:
+        if not _acquire_lock():
+            try:
+                import tkinter as tk
+                root = tk.Tk()
+                root.withdraw()
+                messagebox.showwarning(
+                    "ShipNetMonitor",
+                    "Another instance is already running.",
+                )
+                root.destroy()
+            except Exception:
+                pass
+            sys.exit(0)
+
+        self.config = AppConfig()
+        self.config.write_default_ini()
+
+        # Set theme before CTk init
+        ctk.set_appearance_mode(self.config.theme)
+        ctk.set_default_color_theme("blue")
+
+        super().__init__()
+
+        # Hide root window — we use Toplevels
+        self.withdraw()
+        self.title("ShipNetMonitor")
+        self.protocol("WM_DELETE_WINDOW", self._on_quit)
+
+        # Icon
+        ico = os.path.join(BASE_DIR, "assets", "icon.ico")
+        if os.path.exists(ico):
+            try:
+                self.iconbitmap(ico)
+            except Exception:
+                pass
+
+        # Database & monitor
+        self.db = Database()
+        self._queue: queue.Queue = queue.Queue()
+        self.monitor = MonitorController(self.config, self._queue)
+
+        # Latest metrics cache
+        self._latest = {
+            "ping_ms": None,
+            "jitter_ms": None,
+            "packet_loss": None,
+            "download_mbps": None,
+            "upload_mbps": None,
+            "dns_ms": None,
+            "http_ms": None,
+            "status": "offline",
+            "last_test_time": None,
+            "last_speed_time": None,
+        }
+        self._rec_blink = True
+
+        # Build both windows (hidden initially)
+        self._mode = "compact"
+        self._compact_win = CompactWindow(self)
+        self._expanded_win = ExpandedWindow(self)
+
+        # Show initial mode
+        if self.config.default_mode == "expanded":
+            self._show_expanded()
+        else:
+            self._show_compact()
+
+        # Start monitoring
+        self.monitor.start()
+        self._poll_queue()
+        self._blink_rec()
+
+    # ------------------------------------------------------------------
+    # Mode switching
+    # ------------------------------------------------------------------
+
+    def _show_compact(self) -> None:
+        self._mode = "compact"
+        self._expanded_win.withdraw()
+        self._compact_win.deiconify()
+
+    def _show_expanded(self) -> None:
+        self._mode = "expanded"
+        self._compact_win.withdraw()
+        self._expanded_win.deiconify()
+        self._expanded_win.refresh_all()
+
+    def toggle_mode(self) -> None:
+        if self._mode == "compact":
+            self._show_expanded()
+        else:
+            self._show_compact()
+
+    # ------------------------------------------------------------------
+    # Queue polling — GUI thread
+    # ------------------------------------------------------------------
+
+    def _poll_queue(self) -> None:
+        try:
+            while True:
+                result = self._queue.get_nowait()
+                self._process_result(result)
+        except queue.Empty:
+            pass
+        self.after(500, self._poll_queue)
+
+    def _process_result(self, result) -> None:
+        now_str = datetime.now(timezone.utc).strftime("%H:%M UTC")
+        status = "offline"
+
+        if isinstance(result, PingResult):
+            self._latest["ping_ms"] = result.ping_ms
+            self._latest["jitter_ms"] = result.jitter_ms
+            self._latest["packet_loss"] = result.packet_loss
+            self._latest["last_test_time"] = now_str
+            status = self.config.classify_overall(
+                result.ping_ms, result.jitter_ms, result.packet_loss
+            )
+            self._latest["status"] = status
+            self.db.insert(
+                "ping",
+                ping_ms=result.ping_ms,
+                jitter_ms=result.jitter_ms,
+                packet_loss=result.packet_loss,
+                status=status,
+            )
+
+        elif isinstance(result, HttpResult):
+            self._latest["http_ms"] = result.http_ms
+            self.db.insert("http", http_ms=result.http_ms, status=result.status)
+
+        elif isinstance(result, DnsResult):
+            self._latest["dns_ms"] = result.dns_ms
+            self.db.insert("dns", dns_ms=result.dns_ms, status=result.status)
+
+        elif isinstance(result, SpeedResult):
+            self._latest["download_mbps"] = result.download_mbps
+            self._latest["upload_mbps"] = result.upload_mbps
+            self._latest["last_speed_time"] = now_str
+            status = self.config.classify_download(result.download_mbps)
+            self.db.insert(
+                "speedtest",
+                download_mbps=result.download_mbps,
+                upload_mbps=result.upload_mbps,
+                ping_ms=result.ping_ms,
+                status=status,
+            )
+
+        # Update views
+        self._compact_win.update_display(self._latest)
+        if self._mode == "expanded":
+            self._expanded_win.update_display(self._latest)
+
+    # ------------------------------------------------------------------
+    # REC blink
+    # ------------------------------------------------------------------
+
+    def _blink_rec(self) -> None:
+        self._rec_blink = not self._rec_blink
+        self._compact_win.set_rec_visible(self._rec_blink)
+        self.after(800, self._blink_rec)
+
+    # ------------------------------------------------------------------
+    # Cleanup
+    # ------------------------------------------------------------------
+
+    def _on_quit(self) -> None:
+        self.monitor.stop()
+        _release_lock()
+        self.destroy()
+
+
+# ======================================================================
+# Compact Window
+# ======================================================================
+
+class CompactWindow(ctk.CTkToplevel):
+    """Small always-on-top widget showing key metrics."""
+
+    def __init__(self, app: App):
+        super().__init__(app)
+        self.app = app
+        cfg = app.config
+
+        self.title("ShipNetMonitor")
+        w, h = cfg.compact_width, cfg.compact_height
+        self.geometry(f"{w}x{h}")
+        self.resizable(False, False)
+        if cfg.always_on_top:
+            self.attributes("-topmost", True)
+        try:
+            self.attributes("-alpha", cfg.window_opacity)
+        except Exception:
+            pass
+        self.protocol("WM_DELETE_WINDOW", app._on_quit)
+
+        # Try icon
+        ico = os.path.join(BASE_DIR, "assets", "icon.ico")
+        if os.path.exists(ico):
+            try:
+                self.iconbitmap(ico)
+            except Exception:
+                pass
+
+        self.configure(fg_color=("#f0f0f0", "#1a1a2e"))
+        self.grid_columnconfigure(0, weight=1)
+
+        # --- Header row ---
+        hdr = ctk.CTkFrame(self, fg_color="transparent", height=24)
+        hdr.grid(row=0, column=0, sticky="ew", padx=4, pady=(2, 0))
+        hdr.grid_columnconfigure(1, weight=1)
+
+        ctk.CTkLabel(
+            hdr, text="\u26f0 ShipNetMonitor",  # ⛰
+            font=ctk.CTkFont(size=11, weight="bold"),
+        ).grid(row=0, column=0, sticky="w")
+
+        btn_frame = ctk.CTkFrame(hdr, fg_color="transparent")
+        btn_frame.grid(row=0, column=2, sticky="e")
+
+        ctk.CTkButton(
+            btn_frame, text="\u2699", width=24, height=20,
+            font=ctk.CTkFont(size=12), fg_color="transparent",
+            hover_color=("#ddd", "#333"),
+            command=lambda: (app._show_expanded(), app._expanded_win._tabview.set("Settings")),
+        ).pack(side="left", padx=1)
+
+        ctk.CTkButton(
+            btn_frame, text="\u2922", width=24, height=20,  # ⤢
+            font=ctk.CTkFont(size=12), fg_color="transparent",
+            hover_color=("#ddd", "#333"),
+            command=app.toggle_mode,
+        ).pack(side="left", padx=1)
+
+        ctk.CTkButton(
+            btn_frame, text="\u2715", width=24, height=20,  # ✕
+            font=ctk.CTkFont(size=12), fg_color="transparent",
+            hover_color=("#fcc", "#633"),
+            command=app._on_quit,
+        ).pack(side="left", padx=1)
+
+        # --- Middle row: status + ping + sparkline ---
+        mid = ctk.CTkFrame(self, fg_color="transparent", height=30)
+        mid.grid(row=1, column=0, sticky="ew", padx=6, pady=0)
+        mid.grid_columnconfigure(3, weight=1)
+
+        self._dot = StatusDot(mid, size=14)
+        self._dot.grid(row=0, column=0, padx=(0, 4))
+
+        self._lbl_conn = ctk.CTkLabel(
+            mid, text="VSAT", font=ctk.CTkFont(size=10, weight="bold"),
+            width=45, anchor="w",
+        )
+        self._lbl_conn.grid(row=0, column=1, padx=(0, 4))
+
+        self._lbl_ping = ctk.CTkLabel(
+            mid, text="PING ---", font=ctk.CTkFont(size=11, weight="bold"),
+            anchor="w",
+        )
+        self._lbl_ping.grid(row=0, column=2, padx=(0, 4))
+
+        self._sparkline = Sparkline(mid, width=100, height=24)
+        self._sparkline.grid(row=0, column=3, sticky="ew", padx=(0, 4))
+
+        self._lbl_status_text = ctk.CTkLabel(
+            mid, text="OFFLINE", font=ctk.CTkFont(size=10, weight="bold"),
+            anchor="e",
+        )
+        self._lbl_status_text.grid(row=0, column=4, padx=(0, 2))
+
+        # --- Bottom row: speed + loss + rec ---
+        bot = ctk.CTkFrame(self, fg_color="transparent", height=24)
+        bot.grid(row=2, column=0, sticky="ew", padx=6, pady=(0, 2))
+        bot.grid_columnconfigure(2, weight=1)
+
+        self._lbl_speed = ctk.CTkLabel(
+            bot,
+            text="\u25b2 --- \u25bc --- Mbps",
+            font=ctk.CTkFont(size=10),
+            anchor="w",
+        )
+        self._lbl_speed.grid(row=0, column=0, sticky="w")
+
+        self._lbl_loss = ctk.CTkLabel(
+            bot, text="PKT LOSS ---", font=ctk.CTkFont(size=10),
+            anchor="w",
+        )
+        self._lbl_loss.grid(row=0, column=1, padx=(8, 0))
+
+        self._lbl_time = ctk.CTkLabel(
+            bot, text="Last test: --:-- UTC", font=ctk.CTkFont(size=9),
+            anchor="w", text_color=("#666", "#999"),
+        )
+        self._lbl_time.grid(row=0, column=2, sticky="w", padx=(8, 0))
+
+        self._lbl_rec = ctk.CTkLabel(
+            bot, text="[\u25cf REC]", font=ctk.CTkFont(size=9, weight="bold"),
+            text_color="#ff1744", anchor="e",
+        )
+        self._lbl_rec.grid(row=0, column=3, sticky="e")
+
+        # Double-click to expand
+        self.bind("<Double-Button-1>", lambda e: app.toggle_mode())
+
+        # Withdraw initially — App will show correct mode
+        self.withdraw()
+
+    def update_display(self, data: dict) -> None:
+        conn = self.app.config.connection_type.upper()
+        self._lbl_conn.configure(text=conn)
+
+        ping = data.get("ping_ms")
+        status = data.get("status", "offline")
+        self._dot.set_status(status)
+
+        if ping is not None:
+            self._lbl_ping.configure(text=f"PING {ping:,.0f} ms")
+        else:
+            self._lbl_ping.configure(text="PING ---")
+
+        status_labels = {
+            "good": "GOOD", "normal": "NORMAL",
+            "degraded": "DEGRADED", "offline": "OFFLINE",
+        }
+        status_colors = {
+            "good": "#00c853", "normal": "#ffd600",
+            "degraded": "#ff1744", "offline": "#888",
+        }
+        self._lbl_status_text.configure(
+            text=status_labels.get(status, "OFFLINE"),
+            text_color=status_colors.get(status, "#888"),
+        )
+
+        dl = data.get("download_mbps")
+        ul = data.get("upload_mbps")
+        dl_str = f"{dl:.1f}" if dl is not None else "---"
+        ul_str = f"{ul:.1f}" if ul is not None else "---"
+        self._lbl_speed.configure(text=f"\u25b2 {ul_str}  \u25bc {dl_str} Mbps")
+
+        loss = data.get("packet_loss")
+        if loss is not None:
+            check = "\u2714" if loss <= 3.0 else "\u2718"
+            self._lbl_loss.configure(text=f"PKT LOSS {loss:.1f}% {check}")
+        else:
+            self._lbl_loss.configure(text="PKT LOSS ---")
+
+        last = data.get("last_test_time")
+        if last:
+            self._lbl_time.configure(text=f"Last test: {last}")
+
+        # Sparkline
+        pings = self.app.db.recent_pings(30)
+        self._sparkline.update_data(pings, status)
+
+    def set_rec_visible(self, visible: bool) -> None:
+        self._lbl_rec.configure(text_color="#ff1744" if visible else "transparent")
+
+
+# ======================================================================
+# Expanded Window
+# ======================================================================
+
+class ExpandedWindow(ctk.CTkToplevel):
+    """Full dashboard with tabs."""
+
+    def __init__(self, app: App):
+        super().__init__(app)
+        self.app = app
+        self.title("ShipNetMonitor")
+        self.geometry("1000x700")
+        self.minsize(800, 500)
+        self.protocol("WM_DELETE_WINDOW", app._on_quit)
+        self.configure(fg_color=("#f5f5f5", "#1a1a2e"))
+
+        ico = os.path.join(BASE_DIR, "assets", "icon.ico")
+        if os.path.exists(ico):
+            try:
+                self.iconbitmap(ico)
+            except Exception:
+                pass
+
+        self.grid_columnconfigure(0, weight=1)
+        self.grid_rowconfigure(1, weight=1)
+
+        # --- Header ---
+        hdr = ctk.CTkFrame(self, fg_color="transparent", height=30)
+        hdr.grid(row=0, column=0, sticky="ew", padx=8, pady=(4, 0))
+        hdr.grid_columnconfigure(1, weight=1)
+
+        self._lbl_title = ctk.CTkLabel(
+            hdr,
+            text=f"\u26f0 ShipNetMonitor  |  {app.config.vessel_name}",
+            font=ctk.CTkFont(size=13, weight="bold"),
+        )
+        self._lbl_title.grid(row=0, column=0, sticky="w")
+
+        self._lbl_clock = ctk.CTkLabel(
+            hdr, text="--:--:-- UTC",
+            font=ctk.CTkFont(size=11),
+        )
+        self._lbl_clock.grid(row=0, column=1, sticky="e", padx=(0, 4))
+
+        btn_frame = ctk.CTkFrame(hdr, fg_color="transparent")
+        btn_frame.grid(row=0, column=2, sticky="e")
+
+        ctk.CTkButton(
+            btn_frame, text="\u2921", width=28, height=22,  # ⤡
+            font=ctk.CTkFont(size=13), fg_color="transparent",
+            hover_color=("#ddd", "#333"),
+            command=app.toggle_mode,
+        ).pack(side="left", padx=2)
+
+        ctk.CTkButton(
+            btn_frame, text="\u2715", width=28, height=22,
+            font=ctk.CTkFont(size=13), fg_color="transparent",
+            hover_color=("#fcc", "#633"),
+            command=app._on_quit,
+        ).pack(side="left", padx=2)
+
+        # --- Tab view ---
+        self._tabview = ctk.CTkTabview(self)
+        self._tabview.grid(row=1, column=0, sticky="nsew", padx=6, pady=4)
+
+        self._tab_dashboard = self._tabview.add("Dashboard")
+        self._tab_history = self._tabview.add("History")
+        self._tab_report = self._tabview.add("Report")
+        self._tab_settings = self._tabview.add("Settings")
+
+        self._build_dashboard_tab()
+        self._build_history_tab()
+        self._build_report_tab()
+        self._build_settings_tab()
+
+        # Clock update
+        self._update_clock()
+
+        self.withdraw()
+
+    # ------------------------------------------------------------------
+    # Dashboard tab
+    # ------------------------------------------------------------------
+
+    def _build_dashboard_tab(self) -> None:
+        tab = self._tab_dashboard
+        tab.grid_columnconfigure((0, 1), weight=1)
+
+        # Metric cards — row 0
+        self._card_ping = MetricCard(tab, title="PING", unit="ms", max_value=3000)
+        self._card_ping.grid(row=0, column=0, padx=6, pady=6, sticky="nsew")
+
+        self._card_jitter = MetricCard(tab, title="JITTER", unit="ms", max_value=500)
+        self._card_jitter.grid(row=0, column=1, padx=6, pady=6, sticky="nsew")
+
+        # Row 1
+        self._card_loss = MetricCard(tab, title="PKT LOSS", unit="%", max_value=20)
+        self._card_loss.grid(row=1, column=0, padx=6, pady=6, sticky="nsew")
+
+        self._card_dns = MetricCard(tab, title="DNS", unit="ms", max_value=2000)
+        self._card_dns.grid(row=1, column=1, padx=6, pady=6, sticky="nsew")
+
+        # Row 2 — download/upload wide card
+        speed_frame = ctk.CTkFrame(tab, corner_radius=8)
+        speed_frame.grid(row=2, column=0, columnspan=2, padx=6, pady=6, sticky="nsew")
+        speed_frame.grid_columnconfigure((0, 1), weight=1)
+
+        ctk.CTkLabel(
+            speed_frame, text="DOWNLOAD / UPLOAD",
+            font=ctk.CTkFont(size=11, weight="bold"),
+        ).grid(row=0, column=0, columnspan=2, sticky="w", padx=8, pady=(6, 0))
+
+        self._lbl_dl = ctk.CTkLabel(
+            speed_frame, text="\u25bc --- Mbps",
+            font=ctk.CTkFont(size=16, weight="bold"), anchor="w",
+        )
+        self._lbl_dl.grid(row=1, column=0, padx=8, pady=2, sticky="w")
+
+        self._lbl_ul = ctk.CTkLabel(
+            speed_frame, text="\u25b2 --- Mbps",
+            font=ctk.CTkFont(size=16, weight="bold"), anchor="w",
+        )
+        self._lbl_ul.grid(row=1, column=1, padx=8, pady=2, sticky="w")
+
+        self._bar_dl = ctk.CTkProgressBar(speed_frame, height=10)
+        self._bar_dl.grid(row=2, column=0, padx=8, pady=2, sticky="ew")
+        self._bar_dl.set(0)
+
+        self._bar_ul = ctk.CTkProgressBar(speed_frame, height=10)
+        self._bar_ul.grid(row=2, column=1, padx=8, pady=2, sticky="ew")
+        self._bar_ul.set(0)
+
+        self._lbl_speed_time = ctk.CTkLabel(
+            speed_frame, text="last: --:-- UTC",
+            font=ctk.CTkFont(size=9), text_color=("#666", "#999"),
+        )
+        self._lbl_speed_time.grid(
+            row=3, column=0, columnspan=2, sticky="w", padx=8, pady=(0, 6)
+        )
+
+        # Row 3 — mini chart
+        tab.grid_rowconfigure(3, weight=1)
+        self._dash_chart = ChartWidget(
+            tab, dark=(self.app.config.theme == "dark")
+        )
+        self._dash_chart.grid(
+            row=3, column=0, columnspan=2, padx=6, pady=6, sticky="nsew"
+        )
+
+        # Row 4 — action buttons
+        btn_row = ctk.CTkFrame(tab, fg_color="transparent")
+        btn_row.grid(row=4, column=0, columnspan=2, pady=(0, 6))
+
+        ctk.CTkButton(
+            btn_row, text="\u25b6 Speedtest", width=110,
+            command=self.app.monitor.trigger_speedtest,
+        ).pack(side="left", padx=4)
+
+        ctk.CTkButton(
+            btn_row, text="Report", width=90,
+            command=lambda: self._tabview.set("Report"),
+        ).pack(side="left", padx=4)
+
+        ctk.CTkButton(
+            btn_row, text="Export CSV", width=100,
+            command=self._export_csv,
+        ).pack(side="left", padx=4)
+
+        ctk.CTkButton(
+            btn_row, text="Settings", width=90,
+            command=lambda: self._tabview.set("Settings"),
+        ).pack(side="left", padx=4)
+
+    # ------------------------------------------------------------------
+    # History tab
+    # ------------------------------------------------------------------
+
+    def _build_history_tab(self) -> None:
+        tab = self._tab_history
+        tab.grid_columnconfigure(0, weight=1)
+        tab.grid_rowconfigure(1, weight=1)
+
+        ctrl = ctk.CTkFrame(tab, fg_color="transparent")
+        ctrl.grid(row=0, column=0, sticky="ew", padx=4, pady=4)
+
+        ctk.CTkLabel(ctrl, text="Metric:", font=ctk.CTkFont(size=11)).pack(
+            side="left", padx=(0, 4)
+        )
+
+        self._hist_metric = ctk.CTkComboBox(
+            ctrl,
+            values=["ping_ms", "jitter_ms", "download_mbps", "upload_mbps", "packet_loss", "dns_ms"],
+            width=150,
+            command=lambda _: self._refresh_history_chart(),
+        )
+        self._hist_metric.set("ping_ms")
+        self._hist_metric.pack(side="left", padx=4)
+
+        ctk.CTkLabel(ctrl, text="Range:", font=ctk.CTkFont(size=11)).pack(
+            side="left", padx=(12, 4)
+        )
+
+        self._hist_range = ctk.CTkComboBox(
+            ctrl,
+            values=["1 hour", "4 hours", "24 hours", "All voyage"],
+            width=120,
+            command=lambda _: self._refresh_history_chart(),
+        )
+        self._hist_range.set("4 hours")
+        self._hist_range.pack(side="left", padx=4)
+
+        ctk.CTkButton(
+            ctrl, text="Refresh", width=70,
+            command=self._refresh_history_chart,
+        ).pack(side="left", padx=8)
+
+        self._hist_chart = ChartWidget(
+            tab, dark=(self.app.config.theme == "dark")
+        )
+        self._hist_chart.grid(row=1, column=0, sticky="nsew", padx=4, pady=4)
+
+    def _refresh_history_chart(self) -> None:
+        metric = self._hist_metric.get()
+        range_str = self._hist_range.get()
+
+        hours_map = {"1 hour": 1, "4 hours": 4, "24 hours": 24, "All voyage": 0}
+        hours = hours_map.get(range_str, 4)
+
+        if hours > 0:
+            data = self.app.db.recent(hours=hours)
+        else:
+            data = self.app.db.all_data()
+
+        # Build thresholds for current metric
+        thresholds = None
+        cfg = self.app.config
+        th = cfg.thresholds
+        metric_thresh_map = {
+            "ping_ms": ("ping_good_ms", "ping_normal_ms"),
+            "jitter_ms": ("jitter_good_ms", "jitter_normal_ms"),
+            "packet_loss": ("packet_loss_good_pct", "packet_loss_normal_pct"),
+            "dns_ms": ("dns_good_ms", "dns_normal_ms"),
+        }
+        if metric in metric_thresh_map:
+            gk, nk = metric_thresh_map[metric]
+            thresholds = {"good": th.get(gk, 0), "normal": th.get(nk, 0)}
+
+        title = f"{metric.replace('_', ' ').title()} — {range_str}"
+        self._hist_chart.plot_timeseries(data, metric=metric, thresholds=thresholds, title=title)
+
+    # ------------------------------------------------------------------
+    # Report tab
+    # ------------------------------------------------------------------
+
+    def _build_report_tab(self) -> None:
+        tab = self._tab_report
+        tab.grid_columnconfigure(0, weight=1)
+        tab.grid_rowconfigure(0, weight=1)
+
+        self._report_text = ctk.CTkTextbox(
+            tab, font=ctk.CTkFont(family="Consolas", size=12),
+            wrap="word",
+        )
+        self._report_text.grid(row=0, column=0, sticky="nsew", padx=4, pady=4)
+
+        btn_row = ctk.CTkFrame(tab, fg_color="transparent")
+        btn_row.grid(row=1, column=0, pady=4)
+
+        ctk.CTkButton(
+            btn_row, text="Generate Report", width=130,
+            command=self._generate_report,
+        ).pack(side="left", padx=4)
+
+        ctk.CTkButton(
+            btn_row, text="Save as TXT", width=110,
+            command=self._save_report,
+        ).pack(side="left", padx=4)
+
+    def _generate_report(self) -> None:
+        reporter = Reporter(self.app.db, self.app.config)
+        text = reporter.generate()
+        self._report_text.delete("1.0", "end")
+        self._report_text.insert("1.0", text)
+
+    def _save_report(self) -> None:
+        default_name = f"report_{datetime.now().strftime('%Y-%m-%d')}.txt"
+        path = filedialog.asksaveasfilename(
+            defaultextension=".txt",
+            filetypes=[("Text files", "*.txt")],
+            initialfile=default_name,
+        )
+        if path:
+            reporter = Reporter(self.app.db, self.app.config)
+            reporter.save_txt(path)
+            messagebox.showinfo("ShipNetMonitor", f"Report saved to:\n{path}")
+
+    # ------------------------------------------------------------------
+    # Settings tab
+    # ------------------------------------------------------------------
+
+    def _build_settings_tab(self) -> None:
+        tab = self._tab_settings
+        tab.grid_columnconfigure(1, weight=1)
+
+        self._settings_entries: dict[str, ctk.CTkEntry | ctk.CTkComboBox] = {}
+        row = 0
+
+        fields = [
+            ("general", "vessel_name", "Vessel Name"),
+            ("general", "voyage", "Voyage"),
+            ("general", "connection_type", "Connection Type"),
+            ("intervals", "ping_interval_sec", "Ping Interval (sec)"),
+            ("intervals", "http_interval_sec", "HTTP Interval (sec)"),
+            ("intervals", "dns_interval_sec", "DNS Interval (sec)"),
+            ("intervals", "speedtest_interval_min", "Speedtest Interval (min)"),
+            ("display", "theme", "Theme"),
+            ("display", "always_on_top", "Always on Top"),
+            ("display", "chart_window_hours", "Chart Window (hours)"),
+        ]
+
+        # Scrollable frame for settings
+        scroll = ctk.CTkScrollableFrame(tab, label_text="Configuration")
+        scroll.grid(row=0, column=0, columnspan=2, sticky="nsew", padx=6, pady=6)
+        tab.grid_rowconfigure(0, weight=1)
+        scroll.grid_columnconfigure(1, weight=1)
+
+        for section, key, label in fields:
+            ctk.CTkLabel(
+                scroll, text=label, font=ctk.CTkFont(size=11), anchor="w",
+            ).grid(row=row, column=0, sticky="w", padx=6, pady=3)
+
+            current = self.app.config.get(section, key)
+
+            if key == "connection_type":
+                w = ctk.CTkComboBox(
+                    scroll, values=["vsat", "starlink", "unknown"], width=200,
+                )
+                w.set(current)
+            elif key == "theme":
+                w = ctk.CTkComboBox(scroll, values=["dark", "light"], width=200)
+                w.set(current)
+            elif key == "always_on_top":
+                w = ctk.CTkComboBox(scroll, values=["true", "false"], width=200)
+                w.set(current)
+            else:
+                w = ctk.CTkEntry(scroll, width=200)
+                w.insert(0, current)
+
+            w.grid(row=row, column=1, sticky="w", padx=6, pady=3)
+            self._settings_entries[f"{section}.{key}"] = w
+            row += 1
+
+        # Status label for messages
+        self._settings_status = ctk.CTkLabel(
+            tab, text="", font=ctk.CTkFont(size=10),
+            text_color=("#060", "#6f6"),
+        )
+        self._settings_status.grid(row=1, column=0, columnspan=2, pady=(0, 2))
+
+        # Apply button
+        ctk.CTkButton(
+            tab, text="Apply", width=100,
+            command=self._apply_settings,
+        ).grid(row=2, column=0, columnspan=2, pady=(0, 8))
+
+    def _apply_settings(self) -> None:
+        cfg = self.app.config
+        for key_path, widget in self._settings_entries.items():
+            section, key = key_path.split(".", 1)
+            if isinstance(widget, ctk.CTkComboBox):
+                val = widget.get()
+            else:
+                val = widget.get()
+            cfg.set(section, key, val)
+        cfg.save()
+        cfg.reload()
+
+        # Apply theme change live
+        ctk.set_appearance_mode(cfg.theme)
+
+        # Update topmost
+        try:
+            self.app._compact_win.attributes("-topmost", cfg.always_on_top)
+        except Exception:
+            pass
+
+        # Update header
+        self._lbl_title.configure(
+            text=f"\u26f0 ShipNetMonitor  |  {cfg.vessel_name}"
+        )
+
+        self._settings_status.configure(text="Settings applied successfully.")
+        self.after(3000, lambda: self._settings_status.configure(text=""))
+
+    # ------------------------------------------------------------------
+    # Export CSV
+    # ------------------------------------------------------------------
+
+    def _export_csv(self) -> None:
+        default_name = f"export_{datetime.now().strftime('%Y-%m-%d')}.csv"
+        path = filedialog.asksaveasfilename(
+            defaultextension=".csv",
+            filetypes=[("CSV files", "*.csv")],
+            initialfile=default_name,
+        )
+        if path:
+            count = self.app.db.export_csv(path)
+            messagebox.showinfo("ShipNetMonitor", f"Exported {count} records to:\n{path}")
+
+    # ------------------------------------------------------------------
+    # Refresh helpers
+    # ------------------------------------------------------------------
+
+    def update_display(self, data: dict) -> None:
+        ping = data.get("ping_ms")
+        jitter = data.get("jitter_ms")
+        loss = data.get("packet_loss")
+        dns = data.get("dns_ms")
+        dl = data.get("download_mbps")
+        ul = data.get("upload_mbps")
+
+        cfg = self.app.config
+        self._card_ping.update_metric(ping, cfg.classify_ping(ping))
+        self._card_jitter.update_metric(jitter, cfg.classify_jitter(jitter))
+        self._card_loss.update_metric(loss, cfg.classify_packet_loss(loss))
+        self._card_dns.update_metric(dns, cfg.classify_dns(dns))
+
+        if dl is not None:
+            self._lbl_dl.configure(text=f"\u25bc {dl:.1f} Mbps")
+            self._bar_dl.set(min(dl / 20.0, 1.0))
+            self._bar_dl.configure(
+                progress_color={"good": "#00c853", "normal": "#ffd600", "degraded": "#ff1744"}.get(
+                    cfg.classify_download(dl), "#888"
+                )
+            )
+        if ul is not None:
+            self._lbl_ul.configure(text=f"\u25b2 {ul:.1f} Mbps")
+            self._bar_ul.set(min(ul / 10.0, 1.0))
+
+        speed_time = data.get("last_speed_time")
+        if speed_time:
+            self._lbl_speed_time.configure(text=f"last: {speed_time}")
+
+        # Update dashboard chart with recent pings
+        recent = self.app.db.recent(test_type="ping", hours=cfg.chart_window_hours)
+        th = cfg.thresholds
+        self._dash_chart.plot_timeseries(
+            recent,
+            metric="ping_ms",
+            thresholds={
+                "good": th.get("ping_good_ms", 800),
+                "normal": th.get("ping_normal_ms", 2000),
+            },
+            title=f"Ping — last {cfg.chart_window_hours} hours",
+        )
+
+    def refresh_all(self) -> None:
+        self.update_display(self.app._latest)
+        self._refresh_history_chart()
+
+    def _update_clock(self) -> None:
+        now = datetime.now(timezone.utc).strftime("%H:%M:%S UTC")
+        self._lbl_clock.configure(text=now)
+        self.after(1000, self._update_clock)

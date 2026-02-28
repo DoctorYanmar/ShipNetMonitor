@@ -1,0 +1,10 @@
+__pycache__/
+*.pyc
+*.pyo
+data/shipnet.db
+shipnet.lock
+*.egg-info/
+dist/
+build/
+.venv/
+venv/
