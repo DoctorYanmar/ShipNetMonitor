@@ -423,7 +423,10 @@ class CompactWindow(ctk.CTkToplevel):
         self._sparkline.update_data(pings, status)
 
     def set_rec_visible(self, visible: bool) -> None:
-        self._lbl_rec.configure(text_color="#ff1744" if visible else "transparent")
+        if visible:
+            self._lbl_rec.configure(text="[\u25cf REC]")
+        else:
+            self._lbl_rec.configure(text="")
 
 
 # ======================================================================
