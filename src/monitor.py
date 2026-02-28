@@ -5,9 +5,16 @@ import queue
 import re
 import socket
 import subprocess
+import sys
 import threading
 import time
-from dataclasses import dataclass, field
+from dataclasses import dataclass
+
+# On Windows, hide subprocess console windows
+_IS_WINDOWS = platform.system().lower() == "windows"
+_SUBPROCESS_FLAGS: int = 0
+if _IS_WINDOWS:
+    _SUBPROCESS_FLAGS = subprocess.CREATE_NO_WINDOW  # 0x08000000
 
 
 @dataclass
@@ -112,19 +119,22 @@ def _parse_ping_unix(output: str) -> tuple[float | None, float | None, float | N
 def ping_host(host: str, count: int = 5, timeout: int = 15) -> PingResult:
     """Run system ping and parse results."""
     result = PingResult(host=host)
-    is_windows = platform.system().lower() == "windows"
     cmd = (
         ["ping", "-n", str(count), host]
-        if is_windows
+        if _IS_WINDOWS
         else ["ping", "-c", str(count), host]
     )
     try:
         proc = subprocess.run(
-            cmd, capture_output=True, text=True, timeout=timeout
+            cmd,
+            capture_output=True,
+            text=True,
+            timeout=timeout,
+            creationflags=_SUBPROCESS_FLAGS,
         )
         output = proc.stdout + proc.stderr
 
-        if is_windows:
+        if _IS_WINDOWS:
             avg, jitter, loss = _parse_ping_windows(output)
         else:
             avg, jitter, loss = _parse_ping_unix(output)
