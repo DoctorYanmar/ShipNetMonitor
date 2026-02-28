@@ -34,8 +34,9 @@ class Sparkline(ctk.CTkFrame):
         self._ax.set_axis_off()
         self._ax.patch.set_alpha(0.0)
 
-        self._canvas = FigureCanvasTkAgg(self._fig, master=self)
-        widget = self._canvas.get_tk_widget()
+        # Must NOT be named self._canvas — CTkFrame uses that internally
+        self._mpl_canvas = FigureCanvasTkAgg(self._fig, master=self)
+        widget = self._mpl_canvas.get_tk_widget()
         widget.configure(highlightthickness=0, bd=0)
         widget.pack(fill="both", expand=True)
 
@@ -48,7 +49,7 @@ class Sparkline(ctk.CTkFrame):
         self._ax.clear()
         self._ax.set_axis_off()
         if not self._data:
-            self._canvas.draw_idle()
+            self._mpl_canvas.draw_idle()
             return
 
         color = STATUS_COLORS.get(self._status, "#888888")
@@ -57,4 +58,4 @@ class Sparkline(ctk.CTkFrame):
             range(len(self._data)), self._data, alpha=0.15, color=color
         )
         self._ax.set_xlim(0, max(len(self._data) - 1, 1))
-        self._canvas.draw_idle()
+        self._mpl_canvas.draw_idle()

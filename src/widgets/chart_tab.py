@@ -41,8 +41,9 @@ class ChartWidget(ctk.CTkFrame):
         self._ax = self._fig.add_subplot(111)
         self._style_axes()
 
-        self._canvas = FigureCanvasTkAgg(self._fig, master=self)
-        self._canvas.get_tk_widget().pack(fill="both", expand=True)
+        # Must NOT be named self._canvas — CTkFrame uses that internally
+        self._mpl_canvas = FigureCanvasTkAgg(self._fig, master=self)
+        self._mpl_canvas.get_tk_widget().pack(fill="both", expand=True)
 
     def _style_axes(self) -> None:
         ax = self._ax
@@ -70,7 +71,7 @@ class ChartWidget(ctk.CTkFrame):
 
         if not data:
             self._ax.set_title(title or "No data", fontsize=11)
-            self._canvas.draw_idle()
+            self._mpl_canvas.draw_idle()
             return
 
         timestamps = []
@@ -88,7 +89,7 @@ class ChartWidget(ctk.CTkFrame):
 
         if not values:
             self._ax.set_title(title or "No data for metric", fontsize=11)
-            self._canvas.draw_idle()
+            self._mpl_canvas.draw_idle()
             return
 
         color = METRIC_COLORS.get(metric, "#42a5f5")
@@ -123,9 +124,9 @@ class ChartWidget(ctk.CTkFrame):
         self._ax.set_ylabel(metric.replace("_", " ").title(), fontsize=9)
 
         self._fig.tight_layout(pad=1.5)
-        self._canvas.draw_idle()
+        self._mpl_canvas.draw_idle()
 
     def clear(self) -> None:
         self._ax.clear()
         self._style_axes()
-        self._canvas.draw_idle()
+        self._mpl_canvas.draw_idle()
