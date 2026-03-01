@@ -615,18 +615,8 @@ class ExpandedFrame(ctk.CTkFrame):
         ).pack(side="left", padx=4)
 
         ctk.CTkButton(
-            btn_row, text="Report", width=90,
-            command=lambda: self._tabview.set("Report"),
-        ).pack(side="left", padx=4)
-
-        ctk.CTkButton(
             btn_row, text="Export CSV", width=100,
             command=self._export_csv,
-        ).pack(side="left", padx=4)
-
-        ctk.CTkButton(
-            btn_row, text="Settings", width=90,
-            command=lambda: self._tabview.set("Settings"),
         ).pack(side="left", padx=4)
 
     # ------------------------------------------------------------------
@@ -704,6 +694,7 @@ class ExpandedFrame(ctk.CTkFrame):
         title = f"{metric.replace('_', ' ').title()} \u2014 {range_str}"
         self._hist_chart.plot_timeseries(
             data, metric=metric, thresholds=thresholds, title=title,
+            show_trend=self.app.config.show_trend_line,
         )
 
     # ------------------------------------------------------------------
@@ -759,14 +750,18 @@ class ExpandedFrame(ctk.CTkFrame):
         tab = self._tab_settings
         tab.grid_columnconfigure(1, weight=1)
 
+        # Destroy previous widgets if rebuilding
+        for child in tab.winfo_children():
+            child.destroy()
+
         self._settings_entries: dict[str, ctk.CTkEntry | ctk.CTkComboBox] = {}
 
-        # Determine which threshold section to show
-        th_section = (
-            "thresholds_starlink"
-            if self.app.config.connection_type == "starlink"
-            else "thresholds_vsat"
-        )
+        # Determine which threshold section to show based on current type
+        ct = self.app.config.connection_type
+        th_section = f"thresholds_{ct}"
+        # Validate section exists, fall back to vsat
+        if th_section not in ("thresholds_vsat", "thresholds_starlink", "thresholds_unknown"):
+            th_section = "thresholds_vsat"
 
         fields = [
             ("general", "vessel_name", "Vessel Name"),
@@ -779,7 +774,8 @@ class ExpandedFrame(ctk.CTkFrame):
             ("display", "theme", "Theme"),
             ("display", "always_on_top", "Always on Top"),
             ("display", "chart_window_hours", "Chart Window (hours)"),
-            # --- Thresholds (editable) ---
+            ("display", "show_trend_line", "Show Trend Line"),
+            # --- Thresholds (editable, per connection type) ---
             (th_section, "ping_good_ms", "Ping GOOD below (ms)"),
             (th_section, "ping_normal_ms", "Ping NORMAL below (ms)"),
             (th_section, "jitter_good_ms", "Jitter GOOD below (ms)"),
@@ -805,7 +801,7 @@ class ExpandedFrame(ctk.CTkFrame):
                 threshold_header_added = True
                 ctk.CTkLabel(
                     scroll,
-                    text=f"--- Thresholds ({self.app.config.connection_type.upper()}) ---",
+                    text=f"--- Thresholds ({ct.upper()}) ---",
                     font=ctk.CTkFont(size=11, weight="bold"),
                     text_color=("gray40", "#aaa"),
                 ).grid(row=grid_row, column=0, columnspan=2, sticky="w", padx=6, pady=(10, 3))
@@ -825,7 +821,7 @@ class ExpandedFrame(ctk.CTkFrame):
             elif key == "theme":
                 w = ctk.CTkComboBox(scroll, values=["dark", "light"], width=200)
                 w.set(current)
-            elif key == "always_on_top":
+            elif key in ("always_on_top", "show_trend_line"):
                 w = ctk.CTkComboBox(scroll, values=["true", "false"], width=200)
                 w.set(current)
             else:
@@ -848,6 +844,8 @@ class ExpandedFrame(ctk.CTkFrame):
 
     def _apply_settings(self) -> None:
         cfg = self.app.config
+        old_ct = cfg.connection_type
+
         for key_path, widget in self._settings_entries.items():
             section, key = key_path.split(".", 1)
             cfg.set(section, key, widget.get())
@@ -864,8 +862,18 @@ class ExpandedFrame(ctk.CTkFrame):
         self._lbl_title.configure(
             text=f"\u26f0 ShipNetMonitor  |  {cfg.vessel_name}"
         )
-        self._settings_status.configure(text="Settings applied successfully.")
-        self.after(3000, lambda: self._settings_status.configure(text=""))
+
+        # Rebuild settings if connection type changed (thresholds section differs)
+        new_ct = cfg.connection_type
+        if new_ct != old_ct:
+            self._build_settings_tab()
+            self._settings_status.configure(
+                text=f"Settings applied. Thresholds switched to {new_ct.upper()}.",
+            )
+            self.after(4000, lambda: self._settings_status.configure(text=""))
+        else:
+            self._settings_status.configure(text="Settings applied successfully.")
+            self.after(3000, lambda: self._settings_status.configure(text=""))
 
     # ------------------------------------------------------------------
     # Export CSV

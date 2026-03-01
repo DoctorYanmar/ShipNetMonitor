@@ -49,6 +49,18 @@ DEFAULTS = {
         "dns_good_ms": "100",
         "dns_normal_ms": "300",
     },
+    "thresholds_unknown": {
+        "ping_good_ms": "200",
+        "ping_normal_ms": "600",
+        "jitter_good_ms": "50",
+        "jitter_normal_ms": "150",
+        "packet_loss_good_pct": "0.0",
+        "packet_loss_normal_pct": "2.0",
+        "download_good_mbps": "10.0",
+        "download_normal_mbps": "2.0",
+        "dns_good_ms": "200",
+        "dns_normal_ms": "800",
+    },
     "display": {
         "default_mode": "compact",
         "chart_window_hours": "4",
@@ -57,6 +69,7 @@ DEFAULTS = {
         "window_opacity": "0.95",
         "compact_width": "360",
         "compact_height": "110",
+        "show_trend_line": "false",
     },
 }
 
@@ -191,10 +204,17 @@ class AppConfig:
     # Thresholds for the active connection type
     # ------------------------------------------------------------------
 
+    @property
+    def show_trend_line(self) -> bool:
+        return self.getboolean("display", "show_trend_line", False)
+
     def _threshold_section(self) -> str:
         ct = self.connection_type
-        if ct == "starlink":
-            return "thresholds_starlink"
+        section = f"thresholds_{ct}"
+        # Fall back to vsat if section doesn't exist
+        with self._lock:
+            if self._parser.has_section(section):
+                return section
         return "thresholds_vsat"
 
     def threshold(self, key: str) -> float:

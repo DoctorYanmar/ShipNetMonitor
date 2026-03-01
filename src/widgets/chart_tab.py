@@ -5,6 +5,7 @@ import matplotlib
 
 matplotlib.use("Agg")
 
+import numpy as np
 import matplotlib.pyplot as plt
 import matplotlib.dates as mdates
 from matplotlib.backends.backend_tkagg import FigureCanvasTkAgg
@@ -65,6 +66,7 @@ class ChartWidget(ctk.CTkFrame):
         metric: str = "ping_ms",
         thresholds: dict | None = None,
         title: str = "",
+        show_trend: bool = False,
     ) -> None:
         self._ax.clear()
         self._style_axes()
@@ -95,6 +97,21 @@ class ChartWidget(ctk.CTkFrame):
         color = METRIC_COLORS.get(metric, "#42a5f5")
         self._ax.plot(timestamps, values, color=color, linewidth=1.2, alpha=0.9)
         self._ax.fill_between(timestamps, values, alpha=0.08, color=color)
+
+        # Trend line (linear regression)
+        if show_trend and len(values) >= 3:
+            try:
+                x_num = np.array([ts.timestamp() for ts in timestamps])
+                y_arr = np.array(values)
+                coeffs = np.polyfit(x_num, y_arr, 1)
+                trend_y = np.polyval(coeffs, x_num)
+                self._ax.plot(
+                    timestamps, trend_y,
+                    color="#ff9800", linewidth=2, linestyle="-",
+                    alpha=0.7, label="Trend",
+                )
+            except Exception:
+                pass
 
         # Threshold lines
         if thresholds:
