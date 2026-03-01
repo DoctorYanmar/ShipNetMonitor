@@ -3,12 +3,15 @@
 from __future__ import annotations
 
 import atexit
+import logging
 import os
 import queue
 import sys
 import platform
 from datetime import datetime, timezone
 from tkinter import filedialog, messagebox
+
+log = logging.getLogger("shipnet.app")
 
 import customtkinter as ctk
 
@@ -188,7 +191,17 @@ class App(ctk.CTk):
         self._compact_frame.pack_forget()
         self._expanded_frame.pack(fill="both", expand=True)
 
-        self.geometry("1000x700")
+        # Compute position so the expanded window stays on screen
+        ew, eh = 1000, 700
+        self.update_idletasks()
+        screen_w = self.winfo_screenwidth()
+        screen_h = self.winfo_screenheight()
+        cur_x = self.winfo_x()
+        cur_y = self.winfo_y()
+        x = max(0, min(cur_x, screen_w - ew))
+        y = max(0, min(cur_y, screen_h - eh - 40))  # 40 px for taskbar
+        self.geometry(f"{ew}x{eh}+{x}+{y}")
+
         self.resizable(True, True)
         self.minsize(800, 500)
         self.attributes("-topmost", False)
@@ -257,6 +270,13 @@ class App(ctk.CTk):
                 ping_ms=result.ping_ms,
                 status=dl_status,
             )
+            if result.error:
+                log.warning("Speedtest error: %s", result.error)
+            else:
+                log.info(
+                    "Speedtest result: DL=%.2f UL=%.2f Mbps",
+                    result.download_mbps or 0, result.upload_mbps or 0,
+                )
 
         # Refresh whichever frame is visible
         self._compact_frame.update_display(self._latest)
@@ -741,6 +761,13 @@ class ExpandedFrame(ctk.CTkFrame):
 
         self._settings_entries: dict[str, ctk.CTkEntry | ctk.CTkComboBox] = {}
 
+        # Determine which threshold section to show
+        th_section = (
+            "thresholds_starlink"
+            if self.app.config.connection_type == "starlink"
+            else "thresholds_vsat"
+        )
+
         fields = [
             ("general", "vessel_name", "Vessel Name"),
             ("general", "voyage", "Voyage"),
@@ -752,6 +779,17 @@ class ExpandedFrame(ctk.CTkFrame):
             ("display", "theme", "Theme"),
             ("display", "always_on_top", "Always on Top"),
             ("display", "chart_window_hours", "Chart Window (hours)"),
+            # --- Thresholds (editable) ---
+            (th_section, "ping_good_ms", "Ping GOOD below (ms)"),
+            (th_section, "ping_normal_ms", "Ping NORMAL below (ms)"),
+            (th_section, "jitter_good_ms", "Jitter GOOD below (ms)"),
+            (th_section, "jitter_normal_ms", "Jitter NORMAL below (ms)"),
+            (th_section, "packet_loss_good_pct", "Pkt Loss GOOD below (%)"),
+            (th_section, "packet_loss_normal_pct", "Pkt Loss NORMAL below (%)"),
+            (th_section, "download_good_mbps", "Download GOOD above (Mbps)"),
+            (th_section, "download_normal_mbps", "Download NORMAL above (Mbps)"),
+            (th_section, "dns_good_ms", "DNS GOOD below (ms)"),
+            (th_section, "dns_normal_ms", "DNS NORMAL below (ms)"),
         ]
 
         scroll = ctk.CTkScrollableFrame(tab, label_text="Configuration")
@@ -759,10 +797,23 @@ class ExpandedFrame(ctk.CTkFrame):
         tab.grid_rowconfigure(0, weight=1)
         scroll.grid_columnconfigure(1, weight=1)
 
-        for row, (section, key, label) in enumerate(fields):
+        grid_row = 0
+        threshold_header_added = False
+        for section, key, label in fields:
+            # Add a separator header before threshold fields
+            if section.startswith("thresholds_") and not threshold_header_added:
+                threshold_header_added = True
+                ctk.CTkLabel(
+                    scroll,
+                    text=f"--- Thresholds ({self.app.config.connection_type.upper()}) ---",
+                    font=ctk.CTkFont(size=11, weight="bold"),
+                    text_color=("gray40", "#aaa"),
+                ).grid(row=grid_row, column=0, columnspan=2, sticky="w", padx=6, pady=(10, 3))
+                grid_row += 1
+
             ctk.CTkLabel(
                 scroll, text=label, font=ctk.CTkFont(size=11), anchor="w",
-            ).grid(row=row, column=0, sticky="w", padx=6, pady=3)
+            ).grid(row=grid_row, column=0, sticky="w", padx=6, pady=3)
 
             current = self.app.config.get(section, key)
 
@@ -781,8 +832,9 @@ class ExpandedFrame(ctk.CTkFrame):
                 w = ctk.CTkEntry(scroll, width=200)
                 w.insert(0, current)
 
-            w.grid(row=row, column=1, sticky="w", padx=6, pady=3)
+            w.grid(row=grid_row, column=1, sticky="w", padx=6, pady=3)
             self._settings_entries[f"{section}.{key}"] = w
+            grid_row += 1
 
         self._settings_status = ctk.CTkLabel(
             tab, text="", font=ctk.CTkFont(size=10),

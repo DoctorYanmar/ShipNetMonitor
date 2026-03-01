@@ -1,5 +1,6 @@
 """Background monitoring workers — ping, HTTP, DNS, speedtest."""
 
+import logging
 import platform
 import queue
 import re
@@ -9,6 +10,8 @@ import sys
 import threading
 import time
 from dataclasses import dataclass
+
+log = logging.getLogger("shipnet.monitor")
 
 # On Windows, hide subprocess console windows
 _IS_WINDOWS = platform.system().lower() == "windows"
@@ -156,6 +159,14 @@ def ping_host(host: str, count: int = 5, timeout: int = 15) -> PingResult:
         result.status = "offline"
         result.error = str(exc)
 
+    log.info(
+        "PING %s  avg=%.0f ms  jitter=%s  loss=%s%%  [%s]",
+        host,
+        result.ping_ms or 0,
+        f"{result.jitter_ms:.0f}" if result.jitter_ms is not None else "N/A",
+        f"{result.packet_loss:.1f}" if result.packet_loss is not None else "N/A",
+        result.status,
+    )
     return result
 
 
@@ -177,6 +188,7 @@ def http_check(url: str, timeout: int = 10) -> HttpResult:
     except Exception as exc:
         result.status = "offline"
         result.error = str(exc)
+    log.info("HTTP  %s  %.0f ms  [%s]", url, result.http_ms or 0, result.status)
     return result
 
 
@@ -200,6 +212,7 @@ def dns_resolve(host: str, timeout: int = 10) -> DnsResult:
         result.error = str(exc)
     finally:
         socket.setdefaulttimeout(old_timeout)
+    log.info("DNS   %s  %.0f ms  [%s]", host, result.dns_ms or 0, result.status)
     return result
 
 
@@ -210,21 +223,31 @@ def dns_resolve(host: str, timeout: int = 10) -> DnsResult:
 def run_speedtest(timeout: int = 120) -> SpeedResult:
     """Run speedtest-cli and return results."""
     result = SpeedResult()
+    log.info("SPEED starting speedtest...")
     try:
         import speedtest as st_module
 
+        log.info("SPEED finding best server...")
         s = st_module.Speedtest()
         s.get_best_server()
+        server = s.best.get("host", "unknown") if hasattr(s, "best") else "unknown"
+        log.info("SPEED server: %s — testing download...", server)
         s.download()
+        log.info("SPEED testing upload...")
         s.upload()
         res = s.results.dict()
         result.download_mbps = round(res.get("download", 0) / 1_000_000, 2)
         result.upload_mbps = round(res.get("upload", 0) / 1_000_000, 2)
         result.ping_ms = res.get("ping")
         result.status = "ok"
+        log.info(
+            "SPEED done!  DL=%.2f Mbps  UL=%.2f Mbps  ping=%.0f ms",
+            result.download_mbps, result.upload_mbps, result.ping_ms or 0,
+        )
     except Exception as exc:
         result.status = "offline"
         result.error = str(exc)
+        log.error("SPEED failed: %s", exc)
     return result
 
 

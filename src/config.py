@@ -27,7 +27,7 @@ DEFAULTS = {
     },
     "thresholds_vsat": {
         "ping_good_ms": "800",
-        "ping_normal_ms": "2000",
+        "ping_normal_ms": "1250",
         "jitter_good_ms": "100",
         "jitter_normal_ms": "300",
         "packet_loss_good_pct": "0.0",

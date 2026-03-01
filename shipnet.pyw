@@ -6,11 +6,20 @@ Usage:
     pythonw shipnet.pyw          # without console (production on Windows)
 """
 
+import logging
 import sys
 import os
 
 # Ensure src/ is importable regardless of cwd
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+
+# Console logging — visible when launched with `python` (not pythonw)
+logging.basicConfig(
+    level=logging.INFO,
+    format="%(asctime)s [%(name)s] %(message)s",
+    datefmt="%H:%M:%S",
+    stream=sys.stdout,
+)
 
 from src.app import App
 
