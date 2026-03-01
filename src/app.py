@@ -558,9 +558,12 @@ class ExpandedFrame(ctk.CTkFrame):
         self._card_dns = MetricCard(tab, title="DNS", unit="ms", max_value=2000)
         self._card_dns.grid(row=1, column=1, padx=6, pady=6, sticky="nsew")
 
+        self._card_http = MetricCard(tab, title="HTTP", unit="ms", max_value=5000)
+        self._card_http.grid(row=2, column=0, padx=6, pady=6, sticky="nsew")
+
         # Download / Upload card
         speed_frame = ctk.CTkFrame(tab, corner_radius=8)
-        speed_frame.grid(row=2, column=0, columnspan=2, padx=6, pady=6, sticky="nsew")
+        speed_frame.grid(row=2, column=1, padx=6, pady=6, sticky="nsew")
         speed_frame.grid_columnconfigure((0, 1), weight=1)
 
         ctk.CTkLabel(
@@ -639,7 +642,7 @@ class ExpandedFrame(ctk.CTkFrame):
             ctrl,
             values=[
                 "ping_ms", "jitter_ms", "download_mbps",
-                "upload_mbps", "packet_loss", "dns_ms",
+                "upload_mbps", "packet_loss", "dns_ms", "http_ms",
             ],
             width=150,
             command=lambda _: self._refresh_history_chart(),
@@ -686,6 +689,7 @@ class ExpandedFrame(ctk.CTkFrame):
             "jitter_ms": ("jitter_good_ms", "jitter_normal_ms"),
             "packet_loss": ("packet_loss_good_pct", "packet_loss_normal_pct"),
             "dns_ms": ("dns_good_ms", "dns_normal_ms"),
+            "http_ms": ("http_good_ms", "http_normal_ms"),
         }
         if metric in metric_thresh_map:
             gk, nk = metric_thresh_map[metric]
@@ -786,6 +790,8 @@ class ExpandedFrame(ctk.CTkFrame):
             (th_section, "download_normal_mbps", "Download NORMAL above (Mbps)"),
             (th_section, "dns_good_ms", "DNS GOOD below (ms)"),
             (th_section, "dns_normal_ms", "DNS NORMAL below (ms)"),
+            (th_section, "http_good_ms", "HTTP GOOD below (ms)"),
+            (th_section, "http_normal_ms", "HTTP NORMAL below (ms)"),
         ]
 
         scroll = ctk.CTkScrollableFrame(tab, label_text="Configuration")
@@ -901,6 +907,7 @@ class ExpandedFrame(ctk.CTkFrame):
         jitter = data.get("jitter_ms")
         loss = data.get("packet_loss")
         dns = data.get("dns_ms")
+        http = data.get("http_ms")
         dl = data.get("download_mbps")
         ul = data.get("upload_mbps")
 
@@ -909,6 +916,7 @@ class ExpandedFrame(ctk.CTkFrame):
         self._card_jitter.update_metric(jitter, cfg.classify_jitter(jitter))
         self._card_loss.update_metric(loss, cfg.classify_packet_loss(loss))
         self._card_dns.update_metric(dns, cfg.classify_dns(dns))
+        self._card_http.update_metric(http, cfg.classify_http(http))
 
         if dl is not None:
             self._lbl_dl.configure(text=f"\u25bc {dl:.1f} Mbps")

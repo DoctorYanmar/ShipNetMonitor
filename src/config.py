@@ -36,6 +36,8 @@ DEFAULTS = {
         "download_normal_mbps": "0.3",
         "dns_good_ms": "500",
         "dns_normal_ms": "1500",
+        "http_good_ms": "2000",
+        "http_normal_ms": "5000",
     },
     "thresholds_starlink": {
         "ping_good_ms": "50",
@@ -48,6 +50,8 @@ DEFAULTS = {
         "download_normal_mbps": "10.0",
         "dns_good_ms": "100",
         "dns_normal_ms": "300",
+        "http_good_ms": "500",
+        "http_normal_ms": "1500",
     },
     "thresholds_unknown": {
         "ping_good_ms": "200",
@@ -60,6 +64,8 @@ DEFAULTS = {
         "download_normal_mbps": "2.0",
         "dns_good_ms": "200",
         "dns_normal_ms": "800",
+        "http_good_ms": "1000",
+        "http_normal_ms": "3000",
     },
     "display": {
         "default_mode": "compact",
@@ -290,6 +296,17 @@ class AppConfig:
         if mbps >= good:
             return "good"
         if mbps >= normal:
+            return "normal"
+        return "degraded"
+
+    def classify_http(self, ms: float | None) -> str:
+        if ms is None:
+            return "offline"
+        good = self.threshold("http_good_ms")
+        normal = self.threshold("http_normal_ms")
+        if ms < good:
+            return "good"
+        if ms <= normal:
             return "normal"
         return "degraded"
 
