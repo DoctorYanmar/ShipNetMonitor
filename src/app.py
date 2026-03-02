@@ -680,7 +680,18 @@ class ExpandedFrame(ctk.CTkFrame):
         hours_map = {"1 hour": 1, "4 hours": 4, "24 hours": 24, "All voyage": 0}
         hours = hours_map.get(range_str, 4)
 
-        data = self.app.db.recent(hours=hours) if hours > 0 else self.app.db.all_data()
+        # Filter by test_type so only rows containing this metric are returned
+        type_map = {
+            "ping_ms": "ping", "jitter_ms": "ping", "packet_loss": "ping",
+            "download_mbps": "speedtest", "upload_mbps": "speedtest",
+            "dns_ms": "dns", "http_ms": "http",
+        }
+        tt = type_map.get(metric)
+        data = (
+            self.app.db.recent(test_type=tt, hours=hours)
+            if hours > 0
+            else self.app.db.all_data(test_type=tt)
+        )
 
         thresholds = None
         th = self.app.config.thresholds
@@ -801,16 +812,20 @@ class ExpandedFrame(ctk.CTkFrame):
 
         grid_row = 0
         threshold_header_added = False
+        self._threshold_header = None  # label reference for live update
         for section, key, label in fields:
             # Add a separator header before threshold fields
             if section.startswith("thresholds_") and not threshold_header_added:
                 threshold_header_added = True
-                ctk.CTkLabel(
+                self._threshold_header = ctk.CTkLabel(
                     scroll,
                     text=f"--- Thresholds ({ct.upper()}) ---",
                     font=ctk.CTkFont(size=11, weight="bold"),
                     text_color=("gray40", "#aaa"),
-                ).grid(row=grid_row, column=0, columnspan=2, sticky="w", padx=6, pady=(10, 3))
+                )
+                self._threshold_header.grid(
+                    row=grid_row, column=0, columnspan=2, sticky="w", padx=6, pady=(10, 3),
+                )
                 grid_row += 1
 
             ctk.CTkLabel(
@@ -822,6 +837,7 @@ class ExpandedFrame(ctk.CTkFrame):
             if key == "connection_type":
                 w = ctk.CTkComboBox(
                     scroll, values=["vsat", "starlink", "unknown"], width=200,
+                    command=self._on_connection_type_preview,
                 )
                 w.set(current)
             elif key == "theme":
@@ -847,6 +863,35 @@ class ExpandedFrame(ctk.CTkFrame):
         ctk.CTkButton(
             tab, text="Apply", width=100, command=self._apply_settings,
         ).grid(row=2, column=0, columnspan=2, pady=(0, 8))
+
+    def _on_connection_type_preview(self, new_ct: str) -> None:
+        """Update threshold fields instantly when the dropdown changes."""
+        new_ct = new_ct.lower()
+        new_section = f"thresholds_{new_ct}"
+        if new_section not in ("thresholds_vsat", "thresholds_starlink", "thresholds_unknown"):
+            return
+
+        # Update header label
+        if self._threshold_header:
+            self._threshold_header.configure(
+                text=f"--- Thresholds ({new_ct.upper()}) ---",
+            )
+
+        # Swap threshold entry values and re-key the entries dict
+        updated = {}
+        for key_path, widget in self._settings_entries.items():
+            section, key = key_path.split(".", 1)
+            if section.startswith("thresholds_"):
+                # Read value from the new profile
+                new_val = self.app.config.get(new_section, key)
+                if isinstance(widget, ctk.CTkEntry):
+                    widget.delete(0, "end")
+                    widget.insert(0, new_val)
+                # Re-key to new section
+                updated[f"{new_section}.{key}"] = widget
+            else:
+                updated[key_path] = widget
+        self._settings_entries = updated
 
     def _apply_settings(self) -> None:
         cfg = self.app.config
