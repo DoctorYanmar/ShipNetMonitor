@@ -10,9 +10,11 @@ from matplotlib.figure import Figure
 
 
 STATUS_COLORS = {
-    "good": "#00c853",
-    "normal": "#ffd600",
-    "degraded": "#ff1744",
+    "excellent": "#00c853",
+    "good": "#66bb6a",
+    "usable": "#ffd600",
+    "limited": "#ff9100",
+    "minimal": "#ff5252",
     "offline": "#888888",
 }
 
