@@ -159,6 +159,9 @@ class App(ctk.CTk):
         }
         self._rec_blink = True
 
+        # Saved expanded window geometry (restored on expand)
+        self._expanded_geometry: str | None = None
+
         # --- Build both frames (packed on demand) ---
         self._mode = ""  # set by _show_*
         self._compact_frame = CompactFrame(self, self)
@@ -182,6 +185,9 @@ class App(ctk.CTk):
     def _show_compact(self) -> None:
         if self._mode == "compact":
             return
+        # Save current expanded geometry before switching away
+        if self._mode == "expanded":
+            self._expanded_geometry = self.geometry()
         self._mode = "compact"
         self._expanded_frame.pack_forget()
         self._compact_frame.pack(fill="both", expand=True)
@@ -204,19 +210,24 @@ class App(ctk.CTk):
         self._compact_frame.pack_forget()
         self._expanded_frame.pack(fill="both", expand=True)
 
-        # Compute position so the expanded window stays on screen
-        ew, eh = 1000, 700
-        self.update_idletasks()
-        screen_w = self.winfo_screenwidth()
-        screen_h = self.winfo_screenheight()
-        cur_x = self.winfo_x()
-        cur_y = self.winfo_y()
-        x = max(0, min(cur_x, screen_w - ew))
-        y = max(0, min(cur_y, screen_h - eh - 40))  # 40 px for taskbar
-        self.geometry(f"{ew}x{eh}+{x}+{y}")
-
         self.resizable(True, True)
-        self.minsize(800, 500)
+        self.minsize(800, 600)
+
+        if self._expanded_geometry:
+            # Restore saved geometry (user-resized)
+            self.geometry(self._expanded_geometry)
+        else:
+            # First-time default: compute position clamped to screen
+            ew, eh = 1000, 820
+            self.update_idletasks()
+            screen_w = self.winfo_screenwidth()
+            screen_h = self.winfo_screenheight()
+            cur_x = self.winfo_x()
+            cur_y = self.winfo_y()
+            x = max(0, min(cur_x, screen_w - ew))
+            y = max(0, min(cur_y, screen_h - eh - 40))  # 40 px for taskbar
+            self.geometry(f"{ew}x{eh}+{x}+{y}")
+
         self.attributes("-topmost", False)
         try:
             self.attributes("-alpha", 1.0)

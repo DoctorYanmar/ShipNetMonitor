@@ -234,7 +234,7 @@ class ChartWidget(ctk.CTkFrame):
 
         time_str = ts.strftime("%H:%M:%S")
 
-        # Update cursor label
+        # Update cursor label (below chart, if visible)
         self._cursor_label.configure(
             text=f"  \u2502 {time_str}  |  {val_str}"
         )
@@ -254,6 +254,22 @@ class ChartWidget(ctk.CTkFrame):
             zorder=10,
         )[0]
 
+        # Annotation box on the chart itself (always visible)
+        ann_text = f"{time_str}\n{val_str}"
+        bbox_props = dict(
+            boxstyle="round,pad=0.3",
+            facecolor=DARK_BG if self._dark else "#fff",
+            edgecolor="#aaa",
+            alpha=0.9,
+        )
+        self._cursor_annotation = self._ax.annotate(
+            ann_text, xy=(ts, val),
+            xytext=(15, 15), textcoords="offset points",
+            fontsize=8, color=DARK_TEXT if self._dark else "#222",
+            bbox=bbox_props,
+            zorder=11,
+        )
+
         self._mpl_canvas.draw_idle()
 
     def _on_mouse_leave(self, event) -> None:
@@ -262,7 +278,10 @@ class ChartWidget(ctk.CTkFrame):
         self._mpl_canvas.draw_idle()
 
     def _clear_cursor(self) -> None:
-        for artist in (self._cursor_vline, self._cursor_hline, self._cursor_dot):
+        for artist in (
+            self._cursor_vline, self._cursor_hline,
+            self._cursor_dot, self._cursor_annotation,
+        ):
             if artist is not None:
                 try:
                     artist.remove()
@@ -271,6 +290,7 @@ class ChartWidget(ctk.CTkFrame):
         self._cursor_vline = None
         self._cursor_hline = None
         self._cursor_dot = None
+        self._cursor_annotation = None
 
     def clear(self) -> None:
         self._ax.clear()
