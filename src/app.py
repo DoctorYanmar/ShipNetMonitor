@@ -203,6 +203,22 @@ class App(ctk.CTk):
         except Exception:
             pass
 
+    def _clamp_to_screen(self, w: int, h: int, x: int, y: int) -> str:
+        """Return geometry string with x,y clamped to keep the window on-screen."""
+        self.update_idletasks()
+        screen_w = self.winfo_screenwidth()
+        screen_h = self.winfo_screenheight()
+        taskbar = 40  # estimated taskbar height
+
+        # Ensure the window isn't wider/taller than the screen
+        w = min(w, screen_w)
+        h = min(h, screen_h - taskbar)
+
+        # Clamp position so the window is fully visible
+        x = max(0, min(x, screen_w - w))
+        y = max(0, min(y, screen_h - h - taskbar))
+        return f"{w}x{h}+{x}+{y}"
+
     def _show_expanded(self) -> None:
         if self._mode == "expanded":
             return
@@ -214,19 +230,20 @@ class App(ctk.CTk):
         self.minsize(800, 600)
 
         if self._expanded_geometry:
-            # Restore saved geometry (user-resized)
-            self.geometry(self._expanded_geometry)
+            # Restore saved geometry — parse and clamp to screen bounds
+            import re as _re
+            m = _re.match(r"(\d+)x(\d+)\+(-?\d+)\+(-?\d+)", self._expanded_geometry)
+            if m:
+                ew, eh, ex, ey = int(m.group(1)), int(m.group(2)), int(m.group(3)), int(m.group(4))
+                self.geometry(self._clamp_to_screen(ew, eh, ex, ey))
+            else:
+                self.geometry(self._expanded_geometry)
         else:
-            # First-time default: compute position clamped to screen
+            # First-time default
             ew, eh = 1000, 820
-            self.update_idletasks()
-            screen_w = self.winfo_screenwidth()
-            screen_h = self.winfo_screenheight()
             cur_x = self.winfo_x()
             cur_y = self.winfo_y()
-            x = max(0, min(cur_x, screen_w - ew))
-            y = max(0, min(cur_y, screen_h - eh - 40))  # 40 px for taskbar
-            self.geometry(f"{ew}x{eh}+{x}+{y}")
+            self.geometry(self._clamp_to_screen(ew, eh, cur_x, cur_y))
 
         self.attributes("-topmost", False)
         try:
@@ -776,7 +793,10 @@ class ExpandedFrame(ctk.CTkFrame):
                 if hours > 0
                 else self.app.db.all_quality_data()
             )
-            thresholds = {"good": 80, "normal": 30}
+            thresholds = {
+                "good": 55, "good_label": "Good (55+)",
+                "normal": 30, "normal_label": "Usable (30+)",
+            }
             title = f"Quality Score \u2014 {range_str}"
             self._hist_chart.plot_timeseries(
                 data, metric="quality_score", thresholds=thresholds,
@@ -1095,12 +1115,16 @@ class ExpandedFrame(ctk.CTkFrame):
             self._lbl_speed_time.configure(text=f"last: {speed_time}")
 
         # Dashboard chart — quality score
+        # Threshold lines match STATUS_TIERS: good≥55, usable≥30
         self._dash_chart.set_tz_offset(self._tz_offset_hours())
         recent = self.app.db.recent_with_quality(hours=cfg.chart_window_hours)
         self._dash_chart.plot_timeseries(
             recent,
             metric="quality_score",
-            thresholds={"good": 80, "normal": 30},
+            thresholds={
+                "good": 55, "good_label": "Good (55+)",
+                "normal": 30, "normal_label": "Usable (30+)",
+            },
             title=f"Quality Score \u2014 last {cfg.chart_window_hours} hours",
         )
 

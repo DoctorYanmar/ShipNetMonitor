@@ -168,15 +168,17 @@ class ChartWidget(ctk.CTkFrame):
         if thresholds:
             good = thresholds.get("good")
             normal = thresholds.get("normal")
+            good_label = thresholds.get("good_label", "Good")
+            normal_label = thresholds.get("normal_label", "Normal")
             if good is not None:
                 self._ax.axhline(
                     y=good, color="#00c853", linestyle="--", linewidth=0.8,
-                    alpha=0.6, label="Good",
+                    alpha=0.6, label=good_label,
                 )
             if normal is not None:
                 self._ax.axhline(
                     y=normal, color="#ffd600", linestyle="--", linewidth=0.8,
-                    alpha=0.6, label="Normal",
+                    alpha=0.6, label=normal_label,
                 )
             self._ax.legend(
                 fontsize=7, loc="upper right",

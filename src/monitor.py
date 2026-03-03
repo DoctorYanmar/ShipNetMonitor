@@ -221,10 +221,30 @@ def dns_resolve(host: str, timeout: int = 10) -> DnsResult:
 # ======================================================================
 
 def run_speedtest(timeout: int = 120) -> SpeedResult:
-    """Run speedtest-cli and return results."""
+    """Run speedtest-cli and return results.
+
+    When launched via pythonw (no console), sys.stdout/stderr are None.
+    The speedtest library writes to these streams internally, so we
+    redirect them to devnull for the duration of the test.
+    """
     result = SpeedResult()
     log.info("SPEED starting speedtest...")
+
+    # Guard against None stdout/stderr (pythonw on Windows)
+    import io
+    import os
+
+    saved_stdout = sys.stdout
+    saved_stderr = sys.stderr
+    devnull = None
     try:
+        if sys.stdout is None or sys.stderr is None:
+            devnull = open(os.devnull, "w")
+            if sys.stdout is None:
+                sys.stdout = devnull
+            if sys.stderr is None:
+                sys.stderr = devnull
+
         import speedtest as st_module
 
         log.info("SPEED finding best server...")
@@ -248,6 +268,11 @@ def run_speedtest(timeout: int = 120) -> SpeedResult:
         result.status = "offline"
         result.error = str(exc)
         log.error("SPEED failed: %s", exc)
+    finally:
+        sys.stdout = saved_stdout
+        sys.stderr = saved_stderr
+        if devnull is not None:
+            devnull.close()
     return result
 
 
