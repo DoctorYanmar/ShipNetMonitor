@@ -3,17 +3,28 @@
 import customtkinter as ctk
 
 STATUS_COLORS = {
-    "good": "#00c853",
+    "excellent": "#00c853",
+    "good": "#66bb6a",
+    "usable": "#ffd600",
+    "limited": "#ff9100",
+    "minimal": "#ff5252",
+    "offline": "#888888",
+    # Legacy mappings for individual metric classify_* results
     "normal": "#ffd600",
     "degraded": "#ff1744",
-    "offline": "#888888",
+    "elevated": "#ffd600",
 }
 
 STATUS_LABELS = {
+    "excellent": "EXCELLENT",
     "good": "GOOD",
+    "usable": "USABLE",
+    "limited": "LIMITED",
+    "minimal": "MINIMAL",
+    "offline": "OFFLINE",
+    # Legacy
     "normal": "NORMAL",
     "degraded": "DEGRADED",
-    "offline": "OFFLINE",
     "elevated": "ELEVATED",
 }
 

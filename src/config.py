@@ -146,6 +146,10 @@ class AppConfig:
         return self.get("general", "voyage")
 
     @property
+    def timezone_str(self) -> str:
+        return self.get("general", "timezone", "UTC")
+
+    @property
     def connection_type(self) -> str:
         return self.get("general", "connection_type", "vsat").lower()
 

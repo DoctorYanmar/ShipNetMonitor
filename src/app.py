@@ -24,7 +24,9 @@ from src.monitor import (
     DnsResult,
     SpeedResult,
 )
+from src.quality import compute_quality_score, classify_status, status_label, STATUS_TIERS
 from src.reporter import Reporter
+from src.tz_util import TZ_CHOICES, display_now, tz_label, parse_tz
 from src.widgets.chart_tab import ChartWidget
 from src.widgets.metric_card import MetricCard
 from src.widgets.sparkline import Sparkline
@@ -32,6 +34,16 @@ from src.widgets.status_dot import StatusDot
 
 BASE_DIR = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 LOCK_FILE = os.path.join(BASE_DIR, "shipnet.lock")
+
+# Quality-score status colors (used in compact + expanded)
+_Q_COLORS = {
+    "excellent": "#00c853",
+    "good": "#66bb6a",
+    "usable": "#ffd600",
+    "limited": "#ff9100",
+    "minimal": "#ff5252",
+    "offline": "#888888",
+}
 
 
 # ======================================================================
@@ -140,6 +152,7 @@ class App(ctk.CTk):
             "upload_mbps": None,
             "dns_ms": None,
             "http_ms": None,
+            "quality_score": None,
             "status": "offline",
             "last_test_time": None,
             "last_speed_time": None,
@@ -218,6 +231,37 @@ class App(ctk.CTk):
             self._show_compact()
 
     # ------------------------------------------------------------------
+    # Display time helper
+    # ------------------------------------------------------------------
+
+    def _display_time_str(self) -> str:
+        """Return current time formatted for display using config timezone."""
+        tz_str = self.config.timezone_str
+        now = display_now(tz_str)
+        label = tz_label(tz_str)
+        return now.strftime("%H:%M") + f" {label}"
+
+    # ------------------------------------------------------------------
+    # Quality score recalculation
+    # ------------------------------------------------------------------
+
+    def _recalc_quality(self) -> tuple[float, str]:
+        """Recalculate quality score from self._latest using current thresholds."""
+        th = self.config.thresholds
+        score, status = compute_quality_score(
+            self._latest["ping_ms"],
+            self._latest["jitter_ms"],
+            self._latest["packet_loss"],
+            self._latest["http_ms"],
+            self._latest["dns_ms"],
+            self._latest["download_mbps"],
+            th,
+        )
+        self._latest["quality_score"] = score
+        self._latest["status"] = status
+        return score, status
+
+    # ------------------------------------------------------------------
     # Queue polling — GUI thread
     # ------------------------------------------------------------------
 
@@ -231,44 +275,51 @@ class App(ctk.CTk):
         self.after(500, self._poll_queue)
 
     def _process_result(self, result) -> None:
-        now_str = datetime.now(timezone.utc).strftime("%H:%M UTC")
+        now_str = self._display_time_str()
 
         if isinstance(result, PingResult):
             self._latest["ping_ms"] = result.ping_ms
             self._latest["jitter_ms"] = result.jitter_ms
             self._latest["packet_loss"] = result.packet_loss
             self._latest["last_test_time"] = now_str
-            status = self.config.classify_overall(
-                result.ping_ms, result.jitter_ms, result.packet_loss
-            )
-            self._latest["status"] = status
+            score, status = self._recalc_quality()
             self.db.insert(
                 "ping",
                 ping_ms=result.ping_ms,
                 jitter_ms=result.jitter_ms,
                 packet_loss=result.packet_loss,
                 status=status,
+                quality_score=score,
             )
 
         elif isinstance(result, HttpResult):
             self._latest["http_ms"] = result.http_ms
-            self.db.insert("http", http_ms=result.http_ms, status=result.status)
+            score, status = self._recalc_quality()
+            self.db.insert(
+                "http", http_ms=result.http_ms,
+                status=status, quality_score=score,
+            )
 
         elif isinstance(result, DnsResult):
             self._latest["dns_ms"] = result.dns_ms
-            self.db.insert("dns", dns_ms=result.dns_ms, status=result.status)
+            score, status = self._recalc_quality()
+            self.db.insert(
+                "dns", dns_ms=result.dns_ms,
+                status=status, quality_score=score,
+            )
 
         elif isinstance(result, SpeedResult):
             self._latest["download_mbps"] = result.download_mbps
             self._latest["upload_mbps"] = result.upload_mbps
             self._latest["last_speed_time"] = now_str
-            dl_status = self.config.classify_download(result.download_mbps)
+            score, status = self._recalc_quality()
             self.db.insert(
                 "speedtest",
                 download_mbps=result.download_mbps,
                 upload_mbps=result.upload_mbps,
                 ping_ms=result.ping_ms,
-                status=dl_status,
+                status=status,
+                quality_score=score,
             )
             if result.error:
                 log.warning("Speedtest error: %s", result.error)
@@ -353,7 +404,7 @@ class CompactFrame(ctk.CTkFrame):
             command=app._on_quit,
         ).pack(side="left", padx=1)
 
-        # --- Middle row: dot + conn + ping + sparkline + status ---
+        # --- Middle row: dot + conn + quality + sparkline + status ---
         mid = ctk.CTkFrame(self, fg_color="transparent", height=30)
         mid.grid(row=1, column=0, sticky="ew", padx=6, pady=0)
         mid.grid_columnconfigure(3, weight=1)
@@ -367,11 +418,11 @@ class CompactFrame(ctk.CTkFrame):
         )
         self._lbl_conn.grid(row=0, column=1, padx=(0, 4))
 
-        self._lbl_ping = ctk.CTkLabel(
-            mid, text="PING ---",
+        self._lbl_quality = ctk.CTkLabel(
+            mid, text="Q: --",
             font=ctk.CTkFont(size=11, weight="bold"), anchor="w",
         )
-        self._lbl_ping.grid(row=0, column=2, padx=(0, 4))
+        self._lbl_quality.grid(row=0, column=2, padx=(0, 4))
 
         self._sparkline = Sparkline(mid, width=100, height=24)
         self._sparkline.grid(row=0, column=3, sticky="ew", padx=(0, 4))
@@ -382,10 +433,10 @@ class CompactFrame(ctk.CTkFrame):
         )
         self._lbl_status_text.grid(row=0, column=4, padx=(0, 2))
 
-        # --- Bottom row: speed + loss + last test + REC ---
+        # --- Bottom row: speed + ping + loss + last test + REC ---
         bot = ctk.CTkFrame(self, fg_color="transparent", height=24)
         bot.grid(row=2, column=0, sticky="ew", padx=6, pady=(0, 2))
-        bot.grid_columnconfigure(2, weight=1)
+        bot.grid_columnconfigure(3, weight=1)
 
         self._lbl_speed = ctk.CTkLabel(
             bot, text="\u25b2 --- \u25bc --- Mbps",
@@ -393,25 +444,31 @@ class CompactFrame(ctk.CTkFrame):
         )
         self._lbl_speed.grid(row=0, column=0, sticky="w")
 
-        self._lbl_loss = ctk.CTkLabel(
-            bot, text="PKT LOSS ---",
+        self._lbl_ping = ctk.CTkLabel(
+            bot, text="PING ---",
             font=ctk.CTkFont(size=10), anchor="w",
         )
-        self._lbl_loss.grid(row=0, column=1, padx=(8, 0))
+        self._lbl_ping.grid(row=0, column=1, padx=(6, 0))
+
+        self._lbl_loss = ctk.CTkLabel(
+            bot, text="LOSS ---",
+            font=ctk.CTkFont(size=10), anchor="w",
+        )
+        self._lbl_loss.grid(row=0, column=2, padx=(6, 0))
 
         self._lbl_time = ctk.CTkLabel(
-            bot, text="Last test: --:-- UTC",
+            bot, text="--:--",
             font=ctk.CTkFont(size=9), anchor="w",
             text_color=("gray40", "gray60"),
         )
-        self._lbl_time.grid(row=0, column=2, sticky="w", padx=(8, 0))
+        self._lbl_time.grid(row=0, column=3, sticky="w", padx=(6, 0))
 
         self._lbl_rec = ctk.CTkLabel(
             bot, text="[\u25cf REC]",
             font=ctk.CTkFont(size=9, weight="bold"),
             text_color="#ff1744", anchor="e",
         )
-        self._lbl_rec.grid(row=0, column=3, sticky="e")
+        self._lbl_rec.grid(row=0, column=4, sticky="e")
 
         # Double-click to expand
         self.bind("<Double-Button-1>", lambda e: app.toggle_mode())
@@ -422,50 +479,49 @@ class CompactFrame(ctk.CTkFrame):
         conn = self.app.config.connection_type.upper()
         self._lbl_conn.configure(text=conn)
 
-        ping = data.get("ping_ms")
+        score = data.get("quality_score")
         status = data.get("status", "offline")
         self._dot.set_status(status)
 
-        if ping is not None:
-            self._lbl_ping.configure(text=f"PING {ping:,.0f} ms")
+        # Quality score display
+        if score is not None:
+            self._lbl_quality.configure(text=f"Q:{score:.0f}")
         else:
-            self._lbl_ping.configure(text="PING ---")
+            self._lbl_quality.configure(text="Q: --")
 
-        status_labels = {
-            "good": "GOOD", "normal": "NORMAL",
-            "degraded": "DEGRADED", "offline": "OFFLINE",
-        }
-        status_colors = {
-            "good": "#00c853", "normal": "#ffd600",
-            "degraded": "#ff1744", "offline": "#888",
-        }
-        self._lbl_status_text.configure(
-            text=status_labels.get(status, "OFFLINE"),
-            text_color=status_colors.get(status, "#888"),
-        )
+        # Status label (5-tier)
+        slabel = status_label(status)
+        scolor = _Q_COLORS.get(status, "#888")
+        self._lbl_status_text.configure(text=slabel, text_color=scolor)
+
+        # Ping on bottom row
+        ping = data.get("ping_ms")
+        if ping is not None:
+            self._lbl_ping.configure(text=f"P:{ping:,.0f}")
+        else:
+            self._lbl_ping.configure(text="P:---")
 
         dl = data.get("download_mbps")
         ul = data.get("upload_mbps")
         dl_str = f"{dl:.1f}" if dl is not None else "---"
         ul_str = f"{ul:.1f}" if ul is not None else "---"
         self._lbl_speed.configure(
-            text=f"\u25b2 {ul_str}  \u25bc {dl_str} Mbps"
+            text=f"\u25b2{ul_str} \u25bc{dl_str}"
         )
 
         loss = data.get("packet_loss")
         if loss is not None:
-            mark = "\u2714" if loss <= 3.0 else "\u2718"
-            self._lbl_loss.configure(text=f"PKT LOSS {loss:.1f}% {mark}")
+            self._lbl_loss.configure(text=f"L:{loss:.0f}%")
         else:
-            self._lbl_loss.configure(text="PKT LOSS ---")
+            self._lbl_loss.configure(text="L:---")
 
         last = data.get("last_test_time")
         if last:
-            self._lbl_time.configure(text=f"Last test: {last}")
+            self._lbl_time.configure(text=last)
 
-        # Sparkline
-        pings = self.app.db.recent_pings(30)
-        self._sparkline.update_data(pings, status)
+        # Sparkline — quality scores
+        scores = self.app.db.recent_quality_scores(30)
+        self._sparkline.update_data(scores, status)
 
     def set_rec_visible(self, visible: bool) -> None:
         if visible:
@@ -539,6 +595,15 @@ class ExpandedFrame(ctk.CTkFrame):
         self._update_clock()
 
     # ------------------------------------------------------------------
+    # Timezone offset for charts
+    # ------------------------------------------------------------------
+
+    def _tz_offset_hours(self) -> float:
+        """Get display timezone offset in hours."""
+        tz = parse_tz(self.app.config.timezone_str)
+        return tz.utcoffset(None).total_seconds() / 3600
+
+    # ------------------------------------------------------------------
     # Dashboard tab
     # ------------------------------------------------------------------
 
@@ -546,24 +611,32 @@ class ExpandedFrame(ctk.CTkFrame):
         tab = self._tab_dashboard
         tab.grid_columnconfigure((0, 1), weight=1)
 
+        # Quality score card — prominent, spans full width
+        self._card_quality = MetricCard(
+            tab, title="QUALITY SCORE", unit="/100", max_value=100,
+        )
+        self._card_quality.grid(
+            row=0, column=0, columnspan=2, padx=6, pady=6, sticky="nsew",
+        )
+
         self._card_ping = MetricCard(tab, title="PING", unit="ms", max_value=3000)
-        self._card_ping.grid(row=0, column=0, padx=6, pady=6, sticky="nsew")
+        self._card_ping.grid(row=1, column=0, padx=6, pady=6, sticky="nsew")
 
         self._card_jitter = MetricCard(tab, title="JITTER", unit="ms", max_value=500)
-        self._card_jitter.grid(row=0, column=1, padx=6, pady=6, sticky="nsew")
+        self._card_jitter.grid(row=1, column=1, padx=6, pady=6, sticky="nsew")
 
         self._card_loss = MetricCard(tab, title="PKT LOSS", unit="%", max_value=20)
-        self._card_loss.grid(row=1, column=0, padx=6, pady=6, sticky="nsew")
+        self._card_loss.grid(row=2, column=0, padx=6, pady=6, sticky="nsew")
 
         self._card_dns = MetricCard(tab, title="DNS", unit="ms", max_value=2000)
-        self._card_dns.grid(row=1, column=1, padx=6, pady=6, sticky="nsew")
+        self._card_dns.grid(row=2, column=1, padx=6, pady=6, sticky="nsew")
 
         self._card_http = MetricCard(tab, title="HTTP", unit="ms", max_value=5000)
-        self._card_http.grid(row=2, column=0, padx=6, pady=6, sticky="nsew")
+        self._card_http.grid(row=3, column=0, padx=6, pady=6, sticky="nsew")
 
         # Download / Upload card
         speed_frame = ctk.CTkFrame(tab, corner_radius=8)
-        speed_frame.grid(row=2, column=1, padx=6, pady=6, sticky="nsew")
+        speed_frame.grid(row=3, column=1, padx=6, pady=6, sticky="nsew")
         speed_frame.grid_columnconfigure((0, 1), weight=1)
 
         ctk.CTkLabel(
@@ -592,25 +665,25 @@ class ExpandedFrame(ctk.CTkFrame):
         self._bar_ul.set(0)
 
         self._lbl_speed_time = ctk.CTkLabel(
-            speed_frame, text="last: --:-- UTC",
+            speed_frame, text="last: --:--",
             font=ctk.CTkFont(size=9), text_color=("gray40", "gray60"),
         )
         self._lbl_speed_time.grid(
             row=3, column=0, columnspan=2, sticky="w", padx=8, pady=(0, 6),
         )
 
-        # Chart
-        tab.grid_rowconfigure(3, weight=1)
+        # Chart — quality score (0-100)
+        tab.grid_rowconfigure(4, weight=1)
         self._dash_chart = ChartWidget(
             tab, dark=(self.app.config.theme == "dark"),
         )
         self._dash_chart.grid(
-            row=3, column=0, columnspan=2, padx=6, pady=6, sticky="nsew",
+            row=4, column=0, columnspan=2, padx=6, pady=6, sticky="nsew",
         )
 
         # Action buttons
         btn_row = ctk.CTkFrame(tab, fg_color="transparent")
-        btn_row.grid(row=4, column=0, columnspan=2, pady=(0, 6))
+        btn_row.grid(row=5, column=0, columnspan=2, pady=(0, 6))
 
         ctk.CTkButton(
             btn_row, text="\u25b6 Speedtest", width=110,
@@ -641,13 +714,14 @@ class ExpandedFrame(ctk.CTkFrame):
         self._hist_metric = ctk.CTkComboBox(
             ctrl,
             values=[
+                "quality_score",
                 "ping_ms", "jitter_ms", "download_mbps",
                 "upload_mbps", "packet_loss", "dns_ms", "http_ms",
             ],
             width=150,
             command=lambda _: self._refresh_history_chart(),
         )
-        self._hist_metric.set("ping_ms")
+        self._hist_metric.set("quality_score")
         self._hist_metric.pack(side="left", padx=4)
 
         ctk.CTkLabel(ctrl, text="Range:", font=ctk.CTkFont(size=11)).pack(
@@ -680,7 +754,26 @@ class ExpandedFrame(ctk.CTkFrame):
         hours_map = {"1 hour": 1, "4 hours": 4, "24 hours": 24, "All voyage": 0}
         hours = hours_map.get(range_str, 4)
 
-        # Filter by test_type so only rows containing this metric are returned
+        # Set timezone offset on chart
+        tz_off = self._tz_offset_hours()
+        self._hist_chart.set_tz_offset(tz_off)
+
+        # Quality score uses its own query (spans all test types)
+        if metric == "quality_score":
+            data = (
+                self.app.db.recent_with_quality(hours=hours)
+                if hours > 0
+                else self.app.db.all_quality_data()
+            )
+            thresholds = {"good": 80, "normal": 30}
+            title = f"Quality Score \u2014 {range_str}"
+            self._hist_chart.plot_timeseries(
+                data, metric="quality_score", thresholds=thresholds,
+                title=title, show_trend=self.app.config.show_trend_line,
+            )
+            return
+
+        # Filter by test_type for individual metrics
         type_map = {
             "ping_ms": "ping", "jitter_ms": "ping", "packet_loss": "ping",
             "download_mbps": "speedtest", "upload_mbps": "speedtest",
@@ -782,6 +875,7 @@ class ExpandedFrame(ctk.CTkFrame):
             ("general", "vessel_name", "Vessel Name"),
             ("general", "voyage", "Voyage"),
             ("general", "connection_type", "Connection Type"),
+            ("general", "timezone", "Timezone"),
             ("intervals", "ping_interval_sec", "Ping Interval (sec)"),
             ("intervals", "http_interval_sec", "HTTP Interval (sec)"),
             ("intervals", "dns_interval_sec", "DNS Interval (sec)"),
@@ -839,6 +933,9 @@ class ExpandedFrame(ctk.CTkFrame):
                     scroll, values=["vsat", "starlink", "unknown"], width=200,
                     command=self._on_connection_type_preview,
                 )
+                w.set(current)
+            elif key == "timezone":
+                w = ctk.CTkComboBox(scroll, values=TZ_CHOICES, width=200)
                 w.set(current)
             elif key == "theme":
                 w = ctk.CTkComboBox(scroll, values=["dark", "light"], width=200)
@@ -955,8 +1052,15 @@ class ExpandedFrame(ctk.CTkFrame):
         http = data.get("http_ms")
         dl = data.get("download_mbps")
         ul = data.get("upload_mbps")
+        score = data.get("quality_score")
+        status = data.get("status", "offline")
 
         cfg = self.app.config
+
+        # Quality card
+        self._card_quality.update_metric(score, status)
+
+        # Individual metric cards
         self._card_ping.update_metric(ping, cfg.classify_ping(ping))
         self._card_jitter.update_metric(jitter, cfg.classify_jitter(jitter))
         self._card_loss.update_metric(loss, cfg.classify_packet_loss(loss))
@@ -979,18 +1083,14 @@ class ExpandedFrame(ctk.CTkFrame):
         if speed_time:
             self._lbl_speed_time.configure(text=f"last: {speed_time}")
 
-        recent = self.app.db.recent(
-            test_type="ping", hours=cfg.chart_window_hours,
-        )
-        th = cfg.thresholds
+        # Dashboard chart — quality score
+        self._dash_chart.set_tz_offset(self._tz_offset_hours())
+        recent = self.app.db.recent_with_quality(hours=cfg.chart_window_hours)
         self._dash_chart.plot_timeseries(
             recent,
-            metric="ping_ms",
-            thresholds={
-                "good": th.get("ping_good_ms", 800),
-                "normal": th.get("ping_normal_ms", 2000),
-            },
-            title=f"Ping \u2014 last {cfg.chart_window_hours} hours",
+            metric="quality_score",
+            thresholds={"good": 80, "normal": 30},
+            title=f"Quality Score \u2014 last {cfg.chart_window_hours} hours",
         )
 
     def refresh_all(self) -> None:
@@ -998,6 +1098,8 @@ class ExpandedFrame(ctk.CTkFrame):
         self._refresh_history_chart()
 
     def _update_clock(self) -> None:
-        now = datetime.now(timezone.utc).strftime("%H:%M:%S UTC")
-        self._lbl_clock.configure(text=now)
+        tz_str = self.app.config.timezone_str
+        now = display_now(tz_str)
+        label = tz_label(tz_str)
+        self._lbl_clock.configure(text=f"{now.strftime('%H:%M:%S')} {label}")
         self.after(1000, self._update_clock)

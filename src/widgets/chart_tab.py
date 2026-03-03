@@ -10,7 +10,7 @@ import matplotlib.pyplot as plt
 import matplotlib.dates as mdates
 from matplotlib.backends.backend_tkagg import FigureCanvasTkAgg
 from matplotlib.figure import Figure
-from datetime import datetime
+from datetime import datetime, timezone, timedelta
 
 
 DARK_BG = "#1a1a2e"
@@ -26,15 +26,28 @@ METRIC_COLORS = {
     "packet_loss": "#ef5350",
     "dns_ms": "#26c6da",
     "http_ms": "#78909c",
+    "quality_score": "#7c4dff",
+}
+
+METRIC_DISPLAY = {
+    "quality_score": "Quality Score",
+    "ping_ms": "Ping Ms",
+    "jitter_ms": "Jitter Ms",
+    "download_mbps": "Download Mbps",
+    "upload_mbps": "Upload Mbps",
+    "packet_loss": "Packet Loss",
+    "dns_ms": "Dns Ms",
+    "http_ms": "Http Ms",
 }
 
 
 class ChartWidget(ctk.CTkFrame):
-    """Embeddable matplotlib chart for time series data."""
+    """Embeddable matplotlib chart for time series data with cursor support."""
 
     def __init__(self, master, dark: bool = True, **kwargs):
         super().__init__(master, **kwargs)
         self._dark = dark
+        self._tz_offset_hours: float = 0.0  # display timezone offset
 
         self._fig = Figure(figsize=(9, 4), dpi=96)
         if dark:
@@ -45,6 +58,32 @@ class ChartWidget(ctk.CTkFrame):
         # Must NOT be named self._canvas — CTkFrame uses that internally
         self._mpl_canvas = FigureCanvasTkAgg(self._fig, master=self)
         self._mpl_canvas.get_tk_widget().pack(fill="both", expand=True)
+
+        # Cursor info label below the chart
+        self._cursor_label = ctk.CTkLabel(
+            self, text="", font=ctk.CTkFont(size=10),
+            text_color=("gray40", "#aaa"), height=18, anchor="w",
+        )
+        self._cursor_label.pack(fill="x", padx=8)
+
+        # Cursor artists (lazy-created on hover)
+        self._cursor_vline = None
+        self._cursor_hline = None
+        self._cursor_dot = None
+        self._cursor_annotation = None
+
+        # Plot data for nearest-point lookup
+        self._plot_timestamps: list[datetime] = []
+        self._plot_values: list[float] = []
+        self._plot_metric: str = ""
+
+        # Connect mouse events
+        self._mpl_canvas.mpl_connect("motion_notify_event", self._on_mouse_move)
+        self._mpl_canvas.mpl_connect("axes_leave_event", self._on_mouse_leave)
+
+    def set_tz_offset(self, hours: float) -> None:
+        """Set display timezone offset (hours from UTC)."""
+        self._tz_offset_hours = hours
 
     def _style_axes(self) -> None:
         ax = self._ax
@@ -68,22 +107,28 @@ class ChartWidget(ctk.CTkFrame):
         title: str = "",
         show_trend: bool = False,
     ) -> None:
+        self._clear_cursor()
         self._ax.clear()
         self._style_axes()
+        self._plot_metric = metric
 
         if not data:
             self._ax.set_title(title or "No data", fontsize=11)
+            self._plot_timestamps = []
+            self._plot_values = []
             self._mpl_canvas.draw_idle()
             return
 
         timestamps = []
         values = []
+        tz_delta = timedelta(hours=self._tz_offset_hours)
         for row in data:
             val = row.get(metric)
             if val is None:
                 continue
             try:
                 ts = datetime.fromisoformat(row["timestamp"])
+                ts = ts + tz_delta  # shift to display timezone
             except (KeyError, ValueError):
                 continue
             timestamps.append(ts)
@@ -91,8 +136,14 @@ class ChartWidget(ctk.CTkFrame):
 
         if not values:
             self._ax.set_title(title or "No data for metric", fontsize=11)
+            self._plot_timestamps = []
+            self._plot_values = []
             self._mpl_canvas.draw_idle()
             return
+
+        # Store for cursor lookup
+        self._plot_timestamps = timestamps
+        self._plot_values = values
 
         color = METRIC_COLORS.get(metric, "#42a5f5")
         self._ax.plot(timestamps, values, color=color, linewidth=1.2, alpha=0.9)
@@ -138,12 +189,92 @@ class ChartWidget(ctk.CTkFrame):
         self._fig.autofmt_xdate(rotation=30, ha="right")
         if title:
             self._ax.set_title(title, fontsize=11)
-        self._ax.set_ylabel(metric.replace("_", " ").title(), fontsize=9)
+        ylabel = METRIC_DISPLAY.get(metric, metric.replace("_", " ").title())
+        self._ax.set_ylabel(ylabel, fontsize=9)
 
         self._fig.tight_layout(pad=1.5)
         self._mpl_canvas.draw_idle()
 
+    # ------------------------------------------------------------------
+    # Cursor / Tooltip
+    # ------------------------------------------------------------------
+
+    def _on_mouse_move(self, event) -> None:
+        if event.inaxes != self._ax or not self._plot_timestamps:
+            self._on_mouse_leave(event)
+            return
+
+        # Find nearest data point by x-coordinate
+        try:
+            mouse_date = mdates.num2date(event.xdata).replace(tzinfo=None)
+        except Exception:
+            return
+
+        best_idx = 0
+        best_dist = abs((self._plot_timestamps[0] - mouse_date).total_seconds())
+        for i in range(1, len(self._plot_timestamps)):
+            dist = abs((self._plot_timestamps[i] - mouse_date).total_seconds())
+            if dist < best_dist:
+                best_dist = dist
+                best_idx = i
+
+        ts = self._plot_timestamps[best_idx]
+        val = self._plot_values[best_idx]
+
+        # Format value based on metric
+        metric = self._plot_metric
+        if metric in ("download_mbps", "upload_mbps"):
+            val_str = f"{val:.2f} Mbps"
+        elif metric == "packet_loss":
+            val_str = f"{val:.1f}%"
+        elif metric == "quality_score":
+            val_str = f"{val:.0f}/100"
+        else:
+            val_str = f"{val:,.0f} ms"
+
+        time_str = ts.strftime("%H:%M:%S")
+
+        # Update cursor label
+        self._cursor_label.configure(
+            text=f"  \u2502 {time_str}  |  {val_str}"
+        )
+
+        # Remove old cursor artists
+        self._clear_cursor()
+
+        # Draw new cursor
+        self._cursor_vline = self._ax.axvline(
+            x=ts, color="#aaa", linewidth=0.7, linestyle=":", alpha=0.6,
+        )
+        self._cursor_hline = self._ax.axhline(
+            y=val, color="#aaa", linewidth=0.7, linestyle=":", alpha=0.6,
+        )
+        self._cursor_dot = self._ax.plot(
+            ts, val, "o", color="#fff", markersize=5, markeredgecolor="#aaa",
+            zorder=10,
+        )[0]
+
+        self._mpl_canvas.draw_idle()
+
+    def _on_mouse_leave(self, event) -> None:
+        self._clear_cursor()
+        self._cursor_label.configure(text="")
+        self._mpl_canvas.draw_idle()
+
+    def _clear_cursor(self) -> None:
+        for artist in (self._cursor_vline, self._cursor_hline, self._cursor_dot):
+            if artist is not None:
+                try:
+                    artist.remove()
+                except (ValueError, AttributeError):
+                    pass
+        self._cursor_vline = None
+        self._cursor_hline = None
+        self._cursor_dot = None
+
     def clear(self) -> None:
         self._ax.clear()
         self._style_axes()
+        self._plot_timestamps = []
+        self._plot_values = []
         self._mpl_canvas.draw_idle()

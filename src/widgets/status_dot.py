@@ -3,10 +3,15 @@
 import customtkinter as ctk
 
 STATUS_COLORS = {
-    "good": "#00c853",
+    "excellent": "#00c853",
+    "good": "#66bb6a",
+    "usable": "#ffd600",
+    "limited": "#ff9100",
+    "minimal": "#ff5252",
+    "offline": "#888888",
+    # Legacy mappings for individual metric cards
     "normal": "#ffd600",
     "degraded": "#ff1744",
-    "offline": "#ff1744",
     "elevated": "#ffd600",
     "ok": "#00c853",
 }

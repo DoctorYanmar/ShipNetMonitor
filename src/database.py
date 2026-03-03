@@ -20,7 +20,8 @@ CREATE TABLE IF NOT EXISTS measurements (
     upload_mbps REAL,
     dns_ms REAL,
     http_ms REAL,
-    status TEXT
+    status TEXT,
+    quality_score REAL
 );
 """
 
@@ -56,6 +57,11 @@ class Database:
         conn = self._conn()
         conn.execute(CREATE_TABLE)
         conn.execute(CREATE_INDEX)
+        # Migration: add quality_score column if missing (older databases)
+        try:
+            conn.execute("ALTER TABLE measurements ADD COLUMN quality_score REAL")
+        except sqlite3.OperationalError:
+            pass  # column already exists
         conn.commit()
 
     def close(self) -> None:
@@ -80,6 +86,7 @@ class Database:
         dns_ms: float | None = None,
         http_ms: float | None = None,
         status: str | None = None,
+        quality_score: float | None = None,
     ) -> int:
         ts = datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%S")
         conn = self._conn()
@@ -87,8 +94,9 @@ class Database:
             """\
             INSERT INTO measurements
                 (timestamp, test_type, ping_ms, jitter_ms, packet_loss,
-                 download_mbps, upload_mbps, dns_ms, http_ms, status)
-            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                 download_mbps, upload_mbps, dns_ms, http_ms, status,
+                 quality_score)
+            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
             """,
             (
                 ts,
@@ -101,6 +109,7 @@ class Database:
                 dns_ms,
                 http_ms,
                 status,
+                quality_score,
             ),
         )
         conn.commit()
@@ -127,10 +136,11 @@ class Database:
         self, test_type: str | None = None, hours: int = 4, limit: int = 5000
     ) -> list[dict]:
         conn = self._conn()
-        since = datetime.now(timezone.utc)
         from datetime import timedelta
 
-        since = (since - timedelta(hours=hours)).strftime("%Y-%m-%dT%H:%M:%S")
+        since = (datetime.now(timezone.utc) - timedelta(hours=hours)).strftime(
+            "%Y-%m-%dT%H:%M:%S"
+        )
         if test_type:
             rows = conn.execute(
                 "SELECT * FROM measurements WHERE test_type=? AND timestamp>=? ORDER BY timestamp LIMIT ?",
@@ -154,6 +164,45 @@ class Database:
             rows = conn.execute(
                 "SELECT * FROM measurements ORDER BY timestamp"
             ).fetchall()
+        return [dict(r) for r in rows]
+
+    def recent_quality_scores(self, n: int = 30) -> list[float]:
+        """Return the last *n* quality scores (for sparkline)."""
+        conn = self._conn()
+        rows = conn.execute(
+            """\
+            SELECT quality_score FROM measurements
+            WHERE quality_score IS NOT NULL
+            ORDER BY id DESC LIMIT ?
+            """,
+            (n,),
+        ).fetchall()
+        return [r["quality_score"] for r in reversed(rows)]
+
+    def recent_with_quality(self, hours: int = 4, limit: int = 5000) -> list[dict]:
+        """Return recent rows that have a quality_score value."""
+        conn = self._conn()
+        from datetime import timedelta
+
+        since = (datetime.now(timezone.utc) - timedelta(hours=hours)).strftime(
+            "%Y-%m-%dT%H:%M:%S"
+        )
+        rows = conn.execute(
+            """\
+            SELECT * FROM measurements
+            WHERE quality_score IS NOT NULL AND timestamp>=?
+            ORDER BY timestamp LIMIT ?
+            """,
+            (since, limit),
+        ).fetchall()
+        return [dict(r) for r in rows]
+
+    def all_quality_data(self) -> list[dict]:
+        """Return all rows with a quality_score value (for 'All voyage')."""
+        conn = self._conn()
+        rows = conn.execute(
+            "SELECT * FROM measurements WHERE quality_score IS NOT NULL ORDER BY timestamp"
+        ).fetchall()
         return [dict(r) for r in rows]
 
     def hourly_averages(self, metric: str = "ping_ms") -> list[dict]:
@@ -195,6 +244,7 @@ class Database:
                 AVG(packet_loss) AS avg_loss,
                 AVG(download_mbps) AS avg_download,
                 AVG(upload_mbps) AS avg_upload,
+                AVG(quality_score) AS avg_quality,
                 COUNT(*) AS total_records
             FROM measurements
             """
@@ -209,12 +259,13 @@ class Database:
                 strftime('%H:00', timestamp) AS utc_hour,
                 AVG(ping_ms) AS avg_ping,
                 AVG(download_mbps) AS avg_download,
+                AVG(quality_score) AS avg_quality,
                 COUNT(*) AS samples
             FROM measurements
-            WHERE ping_ms IS NOT NULL
+            WHERE quality_score IS NOT NULL
             GROUP BY utc_hour
             HAVING samples >= 3
-            ORDER BY avg_ping ASC
+            ORDER BY avg_quality DESC
             LIMIT ?
             """,
             (top_n,),
@@ -225,9 +276,9 @@ class Database:
         conn = self._conn()
         rows = conn.execute(
             """\
-            SELECT timestamp, ping_ms, packet_loss, status
+            SELECT timestamp, ping_ms, packet_loss, quality_score, status
             FROM measurements
-            WHERE status IN ('degraded', 'offline')
+            WHERE status IN ('degraded', 'offline', 'limited', 'minimal')
                OR packet_loss > ?
             ORDER BY timestamp
             """,
