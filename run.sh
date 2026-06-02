@@ -16,7 +16,7 @@ SCRIPT_DIR="$(cd "$(dirname "$0")" && pwd)"
 
 # --- Check Python ---
 PYTHON=""
-for candidate in python3 python; do
+for candidate in python3.12 python3.11 python3 python; do
     if command -v "$candidate" &>/dev/null; then
         PYTHON="$candidate"
         break
@@ -33,6 +33,13 @@ fi
 
 PYVER=$("$PYTHON" -c "import sys; print(f'{sys.version_info.major}.{sys.version_info.minor}')")
 echo " Found Python $PYVER ($PYTHON)"
+if ! "$PYTHON" -c "import sys; raise SystemExit(0 if sys.version_info >= (3, 11) else 1)"; then
+    echo "[ERROR] Python 3.11+ is required."
+    echo "        Install Python 3.11+ from https://www.python.org/downloads/"
+    echo "        or via:  brew install python   (macOS)"
+    echo "                 sudo apt install python3 python3-venv  (Ubuntu/Debian)"
+    exit 1
+fi
 echo ""
 
 # --- Create virtual environment if needed ---
